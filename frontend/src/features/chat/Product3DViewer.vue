@@ -1,5 +1,5 @@
 <script setup lang="ts">
-/* global ResizeObserver, document, Event, HTMLDivElement, HTMLElement */
+/* global ResizeObserver, document, Event, KeyboardEvent, HTMLDivElement, HTMLElement */
 import { onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import * as THREE from 'three'
 import { OrbitControls } from 'three/examples/jsm/controls/OrbitControls.js'
@@ -12,6 +12,7 @@ const props = defineProps<{
   fallbackImage: string
 }>()
 
+const emit = defineEmits<{ ready: []; fallback: [active: boolean] }>()
 const canvasHost = ref<HTMLDivElement | null>(null)
 const stage = ref<HTMLElement | null>(null)
 const loading = ref(true)
@@ -23,38 +24,39 @@ let renderer: THREE.WebGLRenderer | null = null
 let scene: THREE.Scene | null = null
 let camera: THREE.PerspectiveCamera | null = null
 let controls: OrbitControls | null = null
-let animationFrame = 0
 let resizeObserver: ResizeObserver | null = null
 let loadedRoot: THREE.Object3D | null = null
-let defaultCameraPosition = new THREE.Vector3()
-let defaultTarget = new THREE.Vector3()
+// Envelope of the swept horizontal circles, including narrow side brushes.
+// Cache 64 conservative height bands instead of scanning the GLB on every drag.
+const profile = Array.from({ length: 64 }, () => ({ r: 0, low: Infinity, high: -Infinity }))
+const viewOffset = new THREE.Vector3()
+let homeDistance = 0
+let orbitDistance = 0
+const defaultTarget = new THREE.Vector3()
 let modelLoadTimer: ReturnType<typeof globalThis.setTimeout> | null = null
-let modelReadyTimer: ReturnType<typeof globalThis.setTimeout> | null = null
-let modelLoadStartedAt = 0
+let canRetry = true
 let modelLoadRequestId = 0
 
-const MIN_LOADING_VISIBILITY_MS = 420
+const supportsFullscreen = Boolean(document.fullscreenEnabled)
 
 function setLoadingState() {
   loading.value = true
   error.value = ''
   renderState.value = 'loading'
-  modelLoadStartedAt = globalThis.Date.now()
+  emit('fallback', false)
   if (modelLoadTimer) globalThis.clearTimeout(modelLoadTimer)
-  if (modelReadyTimer) globalThis.clearTimeout(modelReadyTimer)
 }
 
-function setError(message: string) {
+function setError(message: string, retry = true) {
+  canRetry = retry
+  modelLoadRequestId++
   loading.value = false
   error.value = message
   renderState.value = 'error'
+  emit('fallback', true)
   if (modelLoadTimer) {
     globalThis.clearTimeout(modelLoadTimer)
     modelLoadTimer = null
-  }
-  if (modelReadyTimer) {
-    globalThis.clearTimeout(modelReadyTimer)
-    modelReadyTimer = null
   }
 }
 
@@ -78,6 +80,7 @@ function clearLoadedModel() {
   scene.remove(loadedRoot)
   disposeObject(loadedRoot)
   loadedRoot = null
+  orbitDistance = homeDistance = 0
 }
 
 function frameModel(model: THREE.Object3D) {
@@ -91,23 +94,72 @@ function frameModel(model: THREE.Object3D) {
   model.position.y -= bounds.min.y
   model.position.z -= center.z
 
-  const distance = maxSize * 2.25
-  defaultTarget.set(0, Math.max(size.y * 0.35, maxSize * 0.18), 0)
-  defaultCameraPosition.set(distance * 0.92, distance * 0.62, distance * 1.05)
-  camera.near = Math.max(maxSize / 100, 0.01)
+  defaultTarget.set(0, size.y * .50, 0)
+  camera.near = maxSize / 100
   camera.far = maxSize * 100
-  camera.position.copy(defaultCameraPosition)
-  camera.lookAt(defaultTarget)
-  controls.target.copy(defaultTarget)
-  controls.minDistance = maxSize * 0.75
+  camera.updateProjectionMatrix()
+  controls.minDistance = maxSize * .78
   controls.maxDistance = maxSize * 5
-  controls.update()
+  resetView()
 }
 
 function resetView() {
   if (!camera || !controls) return
-  camera.position.copy(defaultCameraPosition)
+  if (!loadedRoot) return
+  // The catalog meshes were authored at different angles. Fit actual vertices
+  // to the available perspective frustum, including asymmetric side brushes.
+  const direction = props.modelUrl.includes('/s8-')
+    ? new THREE.Vector3(.94, .57, -.45)
+    : new THREE.Vector3(.59, .59, .89)
+  direction.normalize()
+  const right = new THREE.Vector3().crossVectors(camera.up, direction).normalize()
+  const up = new THREE.Vector3().crossVectors(direction, right)
+  const v = new THREE.Vector3()
+  const halfFov = Math.tan(THREE.MathUtils.degToRad(camera.fov / 2))
+  const width = halfFov * camera.aspect * .79
+  const height = halfFov * .85
+  homeDistance = controls.minDistance
+  orbitDistance = 0
+  for (const band of profile) {
+    band.r = 0
+    band.low = Infinity
+    band.high = -Infinity
+  }
+  loadedRoot.updateMatrixWorld(true)
+  loadedRoot.traverse(child => {
+    if (!(child instanceof THREE.Mesh)) return
+    const positions = child.geometry.getAttribute('position')
+    for (let i = 0; i < positions.count; i++) {
+      v.fromBufferAttribute(positions, i).applyMatrix4(child.matrixWorld).sub(defaultTarget)
+      const extent = Math.max(Math.abs(v.dot(right)) / width, Math.abs(v.dot(up)) / height)
+      homeDistance = Math.max(homeDistance, v.dot(direction) + extent)
+      const y = defaultTarget.y > 0 ? (v.y / defaultTarget.y + 1) / 2 : 0
+      const band = profile[THREE.MathUtils.clamp(Math.floor(y * profile.length), 0, profile.length - 1)]
+      band.r = Math.max(band.r, Math.sqrt(v.x * v.x + v.z * v.z))
+      band.low = Math.min(band.low, v.y)
+      band.high = Math.max(band.high, v.y)
+    }
+  })
+  camera.position.copy(direction).multiplyScalar(homeDistance).add(defaultTarget)
+  controls.maxDistance = Math.max(controls.maxDistance, homeDistance * 1.5)
   controls.target.copy(defaultTarget)
+  controls.update()
+  render()
+}
+
+function zoom(multiplier: number) {
+  if (!camera || !controls) return
+  const distance = THREE.MathUtils.clamp(camera.position.distanceTo(controls.target) * multiplier, controls.minDistance, controls.maxDistance)
+  camera.position.sub(controls.target).setLength(distance).add(controls.target)
+  controls.update()
+}
+
+function rotate(event: KeyboardEvent) {
+  if (!camera || !controls) return
+  const step = ({ ArrowLeft: -.22, ArrowRight: .22 } as Record<string, number>)[event.key]
+  if (!step) return
+  event.preventDefault()
+  camera.position.sub(controls.target).applyAxisAngle(camera.up, step).add(controls.target)
   controls.update()
 }
 
@@ -124,18 +176,15 @@ function loadModel() {
   loader.load(
     props.modelUrl,
     (gltf) => {
-      if (!scene || requestId !== modelLoadRequestId) return
+      if (!scene || requestId !== modelLoadRequestId) {
+        disposeObject(gltf.scene)
+        return
+      }
       loadedRoot = gltf.scene
-      loadedRoot.traverse((child) => {
-        const mesh = child as THREE.Mesh
-        if (mesh.isMesh) {
-          mesh.castShadow = true
-          mesh.receiveShadow = true
-        }
-      })
       const bounds = new THREE.Box3().setFromObject(gltf.scene)
       const size = bounds.getSize(new THREE.Vector3())
       if (!Number.isFinite(size.x + size.y + size.z) || Math.max(size.x, size.y, size.z) < 0.001) {
+        clearLoadedModel()
         setError('3D 模型内容为空，已保留产品图作为预览。')
         return
       }
@@ -145,14 +194,9 @@ function loadModel() {
         globalThis.clearTimeout(modelLoadTimer)
         modelLoadTimer = null
       }
-      const finishLoading = () => {
-        if (requestId !== modelLoadRequestId) return
-        loading.value = false
-        renderState.value = 'ready'
-        modelReadyTimer = null
-      }
-      const remaining = Math.max(0, MIN_LOADING_VISIBILITY_MS - (globalThis.Date.now() - modelLoadStartedAt))
-      modelReadyTimer = globalThis.setTimeout(finishLoading, remaining)
+      loading.value = false
+      renderState.value = 'ready'
+      emit('ready')
     },
     undefined,
     () => {
@@ -167,23 +211,59 @@ function resize() {
   if (!clientWidth || !clientHeight) return
   renderer.setPixelRatio(Math.min(globalThis.devicePixelRatio || 1, 2))
   renderer.setSize(clientWidth, clientHeight, false)
-  camera.aspect = clientWidth / clientHeight
+  const aspect = clientWidth / clientHeight
+  const reframed = Math.abs(aspect - camera.aspect) > .04
+  camera.aspect = aspect
   camera.updateProjectionMatrix()
+  if (reframed && loadedRoot) resetView()
+  else render()
 }
 
-function animate() {
+// For each height band, project every horizontal angle analytically. The
+// horizontal extreme is the tangent to its circle; the vertical extrema lie
+// at its nearest and farthest points. Refitting only as pitch/aspect changes
+// keeps a constant scale around a turn and preserves the user's zoom ratio.
+function fitOrbit() {
+  if (!camera || !controls || !homeDistance) return
+  viewOffset.subVectors(camera.position, controls.target)
+  const distance = viewOffset.length()
+  if (!distance) return
+  const s = THREE.MathUtils.clamp(viewOffset.y / distance, -1, 1)
+  const c = Math.sqrt(1 - s * s)
+  const halfFov = Math.tan(THREE.MathUtils.degToRad(camera.fov / 2))
+  const horizontal = Math.hypot(c, 1 / (halfFov * camera.aspect * .91))
+  const height = halfFov * .90
+  let fit = homeDistance
+  for (const { r, low, high } of profile) {
+    if (low > high) continue
+    for (const y of [low, high]) {
+      fit = Math.max(fit,
+        s * y + r * horizontal,
+        s * y + c * r + Math.abs(c * y - s * r) / height,
+        s * y - c * r + Math.abs(c * y + s * r) / height,
+      )
+    }
+  }
+  if (Math.abs(orbitDistance - fit) < 1e-7) return
+  const zoomRatio = orbitDistance ? distance / orbitDistance : 1
+  orbitDistance = fit
+  controls.maxDistance = Math.max(controls.maxDistance, fit * 1.5)
+  const adjusted = THREE.MathUtils.clamp(fit * zoomRatio, controls.minDistance, controls.maxDistance)
+  camera.position.copy(controls.target).add(viewOffset.setLength(adjusted))
+}
+
+function render() {
   if (!renderer || !scene || !camera) return
-  animationFrame = globalThis.requestAnimationFrame(animate)
-  controls?.update()
+  fitOrbit()
   renderer.render(scene, camera)
 }
 
 function toggleFullscreen() {
-  if (!stage.value) return
+  if (!stage.value || !supportsFullscreen) return
   if (document.fullscreenElement) {
     void document.exitFullscreen()
   } else {
-    void stage.value.requestFullscreen()
+    void stage.value.requestFullscreen().catch(() => syncFullscreen())
   }
 }
 
@@ -194,21 +274,24 @@ function syncFullscreen() {
 
 function handleContextLost(event: Event) {
   event.preventDefault()
-  setError('当前浏览器暂时无法维持 3D 图形上下文，请刷新后重试。')
+  setError('图形连接已中断，已切换为产品图。刷新页面后可重试。', false)
 }
 
 function initScene() {
   if (!canvasHost.value) return
   try {
     scene = new THREE.Scene()
-    scene.background = new THREE.Color('#e8e0d5')
+    const canvas = document.createElement('canvas')
+    const context = canvas.getContext('webgl2', { antialias: true, alpha: true, preserveDrawingBuffer: true })
+    if (!context) {
+      setError('当前浏览器不支持 3D 预览，已显示产品图。', false)
+      return
+    }
     camera = new THREE.PerspectiveCamera(33, 1, 0.1, 1000)
-    renderer = new THREE.WebGLRenderer({ antialias: true, alpha: true, preserveDrawingBuffer: true, powerPreference: 'high-performance' })
+    renderer = new THREE.WebGLRenderer({ canvas, context, alpha: true })
     renderer.outputColorSpace = THREE.SRGBColorSpace
     renderer.toneMapping = THREE.ACESFilmicToneMapping
-    renderer.toneMappingExposure = 1.12
-    renderer.shadowMap.enabled = true
-    renderer.shadowMap.type = THREE.PCFShadowMap
+    renderer.toneMappingExposure = 1.06
     renderer.domElement.style.width = '100%'
     renderer.domElement.style.height = '100%'
     renderer.domElement.style.display = 'block'
@@ -219,24 +302,20 @@ function initScene() {
     scene.add(ambient)
     const key = new THREE.DirectionalLight('#fff7e7', 3.2)
     key.position.set(4, 7, 5)
-    key.castShadow = true
     scene.add(key)
     const fill = new THREE.DirectionalLight(new THREE.Color(props.accent), 1.4)
     fill.position.set(-5, 3, -4)
     scene.add(fill)
 
-    const floor = new THREE.Mesh(
-      new THREE.CircleGeometry(6, 64),
-      new THREE.ShadowMaterial({ color: '#46392e', opacity: 0.18 }),
-    )
-    floor.rotation.x = -Math.PI / 2
-    floor.position.y = -0.02
-    floor.receiveShadow = true
-    scene.add(floor)
-
+    // A product long page must remain scrollable even above the canvas.
+    // Use buttons/pinch for zoom, and keep ordinary wheel/vertical swipes for reading.
+    renderer.domElement.addEventListener('wheel', event => {
+      if (!event.ctrlKey) event.stopImmediatePropagation()
+    }, { capture: true, passive: true })
     controls = new OrbitControls(camera, renderer.domElement)
-    controls.enableDamping = true
-    controls.dampingFactor = 0.075
+    renderer.domElement.style.touchAction = 'pan-y'
+    controls.addEventListener('change', render)
+    controls.enableDamping = false
     controls.enableRotate = true
     controls.enablePan = false
     // Keep a small pole offset so users can inspect the model from every side
@@ -251,22 +330,20 @@ function initScene() {
     document.addEventListener('fullscreenchange', syncFullscreen)
     resize()
     loadModel()
-    animate()
   } catch {
-    setError('当前浏览器不支持 3D 预览，已保留产品图作为预览。')
+    setError('当前浏览器不支持 3D 预览，已保留产品图作为预览。', false)
   }
 }
 
 onMounted(initScene)
 watch(() => props.modelUrl, loadModel)
 onBeforeUnmount(() => {
-  globalThis.cancelAnimationFrame(animationFrame)
   resizeObserver?.disconnect()
   document.removeEventListener('fullscreenchange', syncFullscreen)
   if (modelLoadTimer) globalThis.clearTimeout(modelLoadTimer)
-  if (modelReadyTimer) globalThis.clearTimeout(modelReadyTimer)
   modelLoadRequestId += 1
   clearLoadedModel()
+  controls?.removeEventListener('change', render)
   controls?.dispose()
   renderer?.domElement.removeEventListener('webglcontextlost', handleContextLost)
   renderer?.dispose()
@@ -280,30 +357,65 @@ onBeforeUnmount(() => {
 
 <template>
   <section ref="stage" class="product-3d" :data-render-state="renderState" :aria-label="`${productName} 3D 效果`" :aria-busy="loading">
-    <div ref="canvasHost" class="product-3d__canvas"></div>
-    <div class="product-3d__wash" aria-hidden="true"></div>
-    <div v-if="loading" class="product-3d__state"><span class="product-3d__spinner"></span><b>正在加载 3D 模型</b><small>首次打开需要一点时间</small></div>
-    <div v-else-if="error" class="product-3d__state product-3d__state--error"><img class="product-3d__fallback" :src="fallbackImage" :alt="`${productName} 产品图`" /><b>{{ error }}</b><button type="button" @click="loadModel">重新加载</button></div>
-    <div class="product-3d__toolbar" aria-label="3D 查看操作">
-      <button type="button" aria-label="重置 3D 视角" title="重置视角" @click="resetView">↺</button>
-      <button type="button" :aria-label="isFullscreen ? '退出全屏' : '全屏查看'" :title="isFullscreen ? '退出全屏' : '全屏查看'" @click="toggleFullscreen">{{ isFullscreen ? '×' : '⛶' }}</button>
+    <div v-if="!error && !loading" class="product-3d__shadow" aria-hidden="true"></div>
+    <svg v-if="!error && !loading" class="orbit" viewBox="0 0 560 180" fill="none" stroke="#477e6588" stroke-width="1.3" aria-hidden="true">
+      <path d="M153 148 C-95 108 29 28 277 28 C541 28 673 117 375 152" stroke-dasharray="5 6" />
+      <path d="M145 140L155 148L142 154M383 144L373 152L385 157" stroke-width="2" stroke-linecap="round" />
+    </svg>
+    <div
+      ref="canvasHost" class="product-3d__canvas" :tabindex="renderState === 'ready' ? 0 : -1"
+      :aria-label="`${productName}：拖动或按左右方向键旋转`" @keydown="rotate"
+    ></div>
+    <div v-if="loading || error" class="state" role="status">
+      <img :src="fallbackImage" :alt="productName + ' 产品图'" />
+      <div>{{ error || '正在加载 3D 模型…' }} <button v-if="error && canRetry" type="button" @click="loadModel">重新加载</button></div>
     </div>
-    <p class="product-3d__hint">拖拽 360°旋转 · 滚轮缩放</p>
+    <template v-else>
+      <div class="toolbar">
+        <b>360° 互动体验</b>
+        <div class="tools">
+          <button type="button" aria-label="缩小" @click="zoom(1.22)">−</button>
+          <button type="button" aria-label="放大" @click="zoom(.82)">+</button>
+          <button type="button" aria-label="重置 3D 视角" @click="resetView">↺</button>
+          <button v-if="supportsFullscreen" type="button" :aria-label="isFullscreen ? '退出全屏' : '全屏查看'" @click="toggleFullscreen">{{ isFullscreen ? '×' : '⛶' }}</button>
+        </div>
+      </div>
+      <p class="hint">拖动旋转 · 双指缩放</p>
+    </template>
   </section>
 </template>
 
 <style scoped>
-.product-3d { min-height: 438px; position: relative; align-self: stretch; overflow: hidden; isolation: isolate; background: radial-gradient(circle at 50% 26%, #fffaf0 0, #e9decf 62%, #c6b4a2 100%); }
-.product-3d:fullscreen { width: 100vw; height: 100vh; min-height: 100vh; }
-.product-3d__canvas { position: absolute; z-index: 1; inset: 0; min-height: 0; }
-.product-3d__canvas canvas { width: 100%; height: 100%; display: block; }
-.product-3d__wash { position: absolute; z-index: 0; inset: auto 7% 3%; height: 38%; border-radius: 50%; background: color-mix(in srgb, v-bind(accent) 22%, transparent); filter: blur(32px); opacity: .55; pointer-events: none; }
-.product-3d__state { position: absolute; z-index: 3; inset: 0; display: grid; place-content: center; justify-items: center; gap: 8px; background: rgba(246, 239, 229, .74); color: #3d3026; text-align: center; }
-.product-3d__fallback { width: min(54%, 280px); max-height: 220px; object-fit: contain; filter: drop-shadow(0 18px 14px rgba(61, 38, 20, .22)); }
-.product-3d__state b { font: 600 15px var(--font-ui); }.product-3d__state small { color: #806b5b; font-size: 11px; }.product-3d__state--error button { margin-top: 7px; padding: 9px 14px; border: 1px solid rgba(53, 78, 79, .24); background: #234d50; color: #fffaf1; cursor: pointer; }
-.product-3d__spinner { width: 24px; height: 24px; border: 2px solid rgba(35, 77, 80, .18); border-top-color: #234d50; border-radius: 50%; animation: product-3d-spin .8s linear infinite; }
-.product-3d__toolbar { position: absolute; z-index: 4; right: 18px; bottom: 18px; display: flex; gap: 6px; }.product-3d__toolbar button { width: 34px; height: 34px; border: 1px solid rgba(54, 43, 34, .2); background: rgba(255, 251, 243, .78); color: #3a3028; font-size: 18px; cursor: pointer; backdrop-filter: blur(8px); }.product-3d__toolbar button:hover, .product-3d__toolbar button:focus-visible { border-color: #234d50; background: #fffaf1; }
-.product-3d__hint { position: absolute; z-index: 4; left: 18px; bottom: 20px; margin: 0; color: #725e4f; font: 10px var(--font-mono); letter-spacing: .04em; pointer-events: none; }
-@keyframes product-3d-spin { to { transform: rotate(360deg); } }
-@media (max-width: 640px) { .product-3d { min-height: 340px; }.product-3d__hint { bottom: 16px; left: 14px; }.product-3d__toolbar { right: 14px; bottom: 14px; } }
+.product-3d { min-height: 455px; position: relative; align-self: stretch; overflow: hidden; isolation: isolate; color: #493326; }
+.product-3d:fullscreen { width: 100vw; height: 100vh; min-height: 100vh; background: radial-gradient(ellipse at 50% 72%, #dfc7a9 0, #eadac4 38%, #f4eadb 78%); }
+.product-3d__shadow { position: absolute; bottom: 17%; left: 15%; width: 70%; height: 16%; background: radial-gradient(ellipse, #4e362365, #432d1c38 43%, transparent 71%); filter: blur(6px); transform: rotate(-3deg); }
+.orbit { stroke: #8b624488; position: absolute; left: 6%; width: 88%; bottom: 16%; height: 41%; pointer-events: none; }
+.product-3d__canvas { position: absolute; inset: 7% 0 18%; z-index: 1; cursor: grab; min-height: 0; }
+.product-3d__canvas:active { cursor: grabbing; }
+.product-3d:not([data-render-state=ready]) .product-3d__canvas { visibility: hidden; }
+.toolbar, .tools { display: flex; align-items: center; gap: 6px; }
+.toolbar { position: absolute; left: 19px; right: 19px; top: 15px; justify-content: space-between; z-index: 2; font-size: 12px; letter-spacing: .04em; }
+.tools button, .state button { color: inherit; border: 0; border-radius: 32px; background: #fffaf0d9; font-size: 19px; width: 37px; height: 37px; }
+.tools button:hover { background: #fffaf0; }
+.hint { position: absolute; left: 0; right: 0; bottom: 15%; font-size: 12px; margin: 0; text-align: center; pointer-events: none; }
+.state { display: grid; position: absolute; inset: 4% 4% 17%; grid-template-rows: minmax(0, 1fr) auto; justify-items: center; text-align: center; font-size: 12px; }
+.product-3d[data-render-state=error] .state { inset: 6% 5% 8%; row-gap: 12px; }
+.product-3d[data-render-state=error] .state > div { display: grid; justify-items: center; gap: 10px; }
+.state img { width: 90%; height: 100%; object-fit: contain; filter: drop-shadow(0 21px 14px #432d1c45); }
+.state button { width: auto; padding: 0 13px; font-size: 12px; }
+.product-3d:fullscreen .product-3d__canvas { inset: 4% 0 7%; }
+.product-3d:fullscreen .hint { bottom: 3%; }
+.product-3d:fullscreen .orbit, .product-3d:fullscreen .product-3d__shadow { display: none; }
+@media (prefers-reduced-motion: no-preference) {
+  .product-3d:not(:fullscreen) .product-3d__canvas:not(:focus-within) { animation: lift 4s ease-in-out infinite alternate; }
+  @keyframes lift { from { transform: translateY(-4px); } to { transform: translateY(4px); } }
+}
+@media (max-width: 750px) {
+  .product-3d { min-height: clamp(286px, 87vw, 430px); }
+  .tools { gap: 4px; }
+  .tools button { width: 32px; height: 32px; }
+  .toolbar { inset: 11px 11px auto; font-size: 11px; }
+  .hint, .state { font-size: 11px; }
+  .hint { bottom: 16%; }
+}
 </style>

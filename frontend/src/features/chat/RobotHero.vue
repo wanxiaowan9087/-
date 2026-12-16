@@ -1,83 +1,110 @@
 <script setup lang="ts">
-import { computed, ref, watch } from 'vue'
+/* global WheelEvent, KeyboardEvent, HTMLElement, document, performance */
+import { computed, onMounted, onUnmounted, ref } from 'vue'
 import homeImage from '../../assets/warm-home-hero.png'
 import assistantImage from '../../assets/assistant-xiaozhi.png'
 import assistantWaveImage from '../../assets/assistant-xiaozhi-wave.png'
 import assistantPointImage from '../../assets/assistant-xiaozhi-point.png'
-import { robotImages } from './robotImages'
-import { robotModels } from './robotModels'
-import Product3DViewer from './Product3DViewer.vue'
-
-const props = defineProps<{
-  authenticated: boolean
-  requestedProductId?: string | null
-}>()
+import { products, type RobotProduct } from './product-catalog'
 
 const emit = defineEmits<{
   consult: []
-  authRequired: [productId: string]
-  usageEvent: [eventType: 'product_detail_viewed' | 'product_3d_viewed', productId: string]
+  select: [productId: string]
 }>()
 
-type RobotProduct = {
-  id: string
-  image: string
-  modelUrl: string
-  name: string
-  subtitle: string
-  description: string
-  stat: string
-  accent: string
-  price: number
-  priceNote: string
-  features: string[]
-  scene: string
-  floor: string
-  care: string
-  heroIndex: number
-  featured?: boolean
-}
-
-const products: RobotProduct[] = [
-  {
-    id: 's8-luna', image: robotImages['s8-luna'].src, modelUrl: robotModels['s8-luna'], name: 'S8 皓月', subtitle: '静音深度清洁',
-    description: '面向一居室、儿童房与夜间清扫；56 dB 静音运行，双线激光识别桌腿、电线和低矮障碍。', stat: '56 dB', accent: '#d9b07a', price: 3499, priceNote: '含基础上门安装与一年质保',
-    features: ['双线激光避障', '零缠绕主刷', '静音夜航模式'], scene: '一居室、儿童房、夜间清扫', floor: '木地板 / 瓷砖 / 短毛地毯', care: '避障优先，降低夜间噪声', heroIndex: 0, featured: true,
-  },
-  {
-    id: 'x9-obsidian', image: robotImages['x9-obsidian'].src, modelUrl: robotModels['x9-obsidian'], name: 'X9 曜石', subtitle: '全屋导航旗舰',
-    description: '面向三居及复式大户型；12,000 Pa 吸力搭配多层地图，能按房间、楼层与清洁顺序自动重规划。', stat: '12,000 Pa', accent: '#7ec5d7', price: 4999, priceNote: '含自动集尘基站与两年质保',
-    features: ['D 型边角贴合', '多层地图记忆', '12,000 Pa 强劲吸力'], scene: '三居、复式与开放式客餐厅', floor: '瓷砖 / 木地板 / 中短毛地毯', care: '大面积高频吸尘与分区管理', heroIndex: 1, featured: true,
-  },
-  {
-    id: 'm6-terra', image: robotImages['m6-terra'].src, modelUrl: robotModels['m6-terra'], name: 'M6 霞陶', subtitle: '地面精细护理',
-    description: '面向地毯与硬质地面混铺家庭；双旋拖布遇地毯自动抬升，180 分钟续航覆盖大面积拖洗。', stat: '180 min', accent: '#c9825d', price: 4599, priceNote: '含旋转拖布套件与两年质保',
-    features: ['双旋拖布升降', '地毯自动增压', '180 分钟续航'], scene: '地毯混铺、餐桌区与高频拖洗', floor: '木地板 / 瓷砖 / 地毯混铺', care: '拖布抬升，避免湿拖地毯', heroIndex: 2, featured: true,
-  },
-  {
-    id: 's8-air', image: robotImages['s8-air'].src, modelUrl: robotModels['s8-air'], name: 'S8 Air', subtitle: '小户型轻量方案',
-    description: '面向租房、一居与书房；纤薄机身可进入沙发、床底，宠物毛发模式减少毛发缠绕和重复回扫。', stat: '0.4 L', accent: '#b9996d', price: 2799, priceNote: '含耗材礼包与一年质保',
-    features: ['纤薄机身', '宠物毛发模式', '一键分区清洁'], scene: '租房、一居、书房与养宠家庭', floor: '木地板 / 瓷砖 / 低矮家具底部', care: '轻量日常维护与毛发收集', heroIndex: 0,
-  },
-  {
-    id: 'x9-edge', image: robotImages['x9-edge'].src, modelUrl: robotModels['x9-edge'], name: 'X9 Edge', subtitle: '边角强化清洁',
-    description: '面向桌椅多、墙根多的户型；D 型机身与伸缩边刷贴近踢脚线，重点补扫墙角和餐桌腿周边。', stat: '99.2%', accent: '#679fb1', price: 4299, priceNote: '含边角清洁套件与两年质保',
-    features: ['毫米级贴边', '伸缩边刷', '家具识别建图'], scene: '餐桌区、桌椅密集与复杂墙角', floor: '瓷砖 / 木地板 / 踢脚线边缘', care: '贴边补扫，减少转角遗漏', heroIndex: 1,
-  },
-  {
-    id: 'm6-mini', image: robotImages['m6-mini'].src, modelUrl: robotModels['m6-mini'], name: 'M6 Mini', subtitle: '木地板温柔护理',
-    description: '面向原木地板、婴幼儿活动区；三档电子控水避免积水，低压拖洗适合日常浮灰与轻污渍。', stat: '3 档水量', accent: '#ad7057', price: 3299, priceNote: '含地板护理拖布与一年质保',
-    features: ['电子水量控制', '可拆洗拖布盘', '低噪缓行模式'], scene: '原木地板、儿童活动区与轻污渍', floor: '原木 / 复合木地板 / 瓷砖', care: '控水湿拖，降低地板受潮风险', heroIndex: 2,
-  },
-]
-
 const robots = products.filter((product) => product.featured)
+const productSeries = [
+  { id: 's8', name: 'S8 系列', tagline: '安静融入日常', description: '夜间清扫、轻量扫拖与单房间按键干扫。' },
+  { id: 'x9', name: 'X9 系列', tagline: '复杂空间，从容应对', description: '全屋导航、边角强化与胶刷毛发维护。' },
+  { id: 'm6', name: 'M6 系列', tagline: '木地板与瓷砖的日常清洁选型', description: '分区护理、定时扫拖与短程点扫。' },
+].map((series) => ({
+  ...series,
+  products: products.filter((product) => product.id.startsWith(`${series.id}-`)),
+}))
 const activeIndex = ref(1)
 const isAnimating = ref(false)
-const selectedProduct = ref<RobotProduct | null>(null)
-const detailMode = ref<'image' | '3d'>('image')
 const assistantActing = ref(false)
 const activeRobot = computed(() => robots[activeIndex.value])
+
+let coverFrame = 0
+let coverDirection: 'expand' | 'collapse' | null = null
+function cancelCoverTransition() {
+  globalThis.cancelAnimationFrame(coverFrame)
+  coverFrame = 0
+  coverDirection = null
+}
+
+function startCoverTransition(target: number) {
+  cancelCoverTransition()
+  const start = globalThis.scrollY
+  if (globalThis.matchMedia('(prefers-reduced-motion: reduce)').matches) {
+    globalThis.scrollTo({ top: target, behavior: 'instant' })
+    return
+  }
+  coverDirection = target > start ? 'expand' : 'collapse'
+  const started = performance.now()
+  function step(now: number) {
+    const progress = Math.min((now - started) / 480, 1)
+    // A small overshoot keeps the spring landing. Explicit instant writes
+    // prevent html's smooth-scroll from restarting on every animation frame.
+    const eased = 1 + 1.65 * (progress - 1) ** 3 + .65 * (progress - 1) ** 2
+    globalThis.scrollTo({ top: start + (target - start) * eased, behavior: 'instant' })
+    if (progress < 1) coverFrame = globalThis.requestAnimationFrame(step)
+    else cancelCoverTransition()
+  }
+  coverFrame = globalThis.requestAnimationFrame(step)
+}
+
+function onCoverWheel(event: WheelEvent) {
+  const insideDialog = event.target instanceof HTMLElement && event.target.closest('[role="dialog"]')
+  if (event.ctrlKey || event.metaKey || event.shiftKey || insideDialog ||
+      Math.abs(event.deltaX) > Math.abs(event.deltaY) ||
+      globalThis.matchMedia('(prefers-reduced-motion: reduce)').matches) {
+    cancelCoverTransition()
+    return
+  }
+  if (event.deltaY === 0) return
+  const lineup = document.getElementById('robot-lineup')
+  if (!lineup?.getClientRects().length) return
+  const lineupTop = lineup.getBoundingClientRect().top + globalThis.scrollY
+  const direction = event.deltaY > 0 ? 'expand' : 'collapse'
+  if (coverDirection !== null) {
+    event.preventDefault()
+    // Reverse from the current position instead of waiting for the previous
+    // landing. Repeated events in the same gesture do not restart the spring.
+    if (direction !== coverDirection) startCoverTransition(direction === 'expand' ? lineupTop : 0)
+    return
+  }
+  if (direction === 'collapse') {
+    // Only pull the cover back at its entrance, not while reading products.
+    const entranceEnd = lineupTop + Math.min(globalThis.innerHeight * .18, 160)
+    if (globalThis.scrollY <= 0 || globalThis.scrollY > entranceEnd) return
+  } else if (globalThis.scrollY > 80) return
+  // Respond to the first gesture, including line/page-based mouse wheels;
+  // there is no accumulated threshold that leaves the page feeling stuck.
+  event.preventDefault()
+  startCoverTransition(direction === 'expand' ? lineupTop : 0)
+}
+
+function onCoverKeydown(event: KeyboardEvent) {
+  if (['ArrowUp', 'ArrowDown', 'PageUp', 'PageDown', 'Home', 'End', ' '].includes(event.key)) {
+    cancelCoverTransition()
+  }
+}
+
+onMounted(() => {
+  globalThis.addEventListener('wheel', onCoverWheel, { passive: false })
+  globalThis.addEventListener('keydown', onCoverKeydown)
+  globalThis.addEventListener('touchstart', cancelCoverTransition, { passive: true })
+  globalThis.addEventListener('pointerdown', cancelCoverTransition, { passive: true })
+})
+onUnmounted(() => {
+  globalThis.removeEventListener('wheel', onCoverWheel)
+  globalThis.removeEventListener('keydown', onCoverKeydown)
+  globalThis.removeEventListener('touchstart', cancelCoverTransition)
+  globalThis.removeEventListener('pointerdown', cancelCoverTransition)
+  cancelCoverTransition()
+})
 
 function navigate(direction: 'next' | 'previous') {
   if (isAnimating.value) return
@@ -101,28 +128,8 @@ function roleFor(index: number) {
 }
 
 function openProduct(product: RobotProduct) {
-  if (!props.authenticated) {
-    emit('authRequired', product.id)
-    return
-  }
-  selectedProduct.value = product
-  detailMode.value = 'image'
-  emit('usageEvent', 'product_detail_viewed', product.id)
-}
-
-watch(
-  () => props.requestedProductId,
-  (productId) => {
-    if (!props.authenticated || !productId) return
-    selectedProduct.value = products.find(product => product.id === productId) ?? null
-    detailMode.value = 'image'
-    if (selectedProduct.value) emit('usageEvent', 'product_detail_viewed', selectedProduct.value.id)
-  },
-)
-
-function startConsultation() {
-  selectedProduct.value = null
-  emit('consult')
+  cancelCoverTransition()
+  emit('select', product.id)
 }
 
 function activateAssistant() {
@@ -134,7 +141,7 @@ function activateAssistant() {
 </script>
 
 <template>
-  <section class="robot-hero" :style="{ '--home-image': `url(${homeImage})`, '--accent': activeRobot.accent }" aria-label="智扫通扫地机器人系列">
+  <section id="top" class="robot-hero" :style="{ '--home-image': `url(${homeImage})`, '--accent': activeRobot.accent }" aria-label="智扫通扫地机器人系列">
     <div class="robot-hero__grain" aria-hidden="true"></div>
     <div class="robot-hero__wash" aria-hidden="true"></div>
     <p class="robot-hero__ghost" aria-hidden="true">CLEAN / HOME</p>
@@ -143,16 +150,16 @@ function activateAssistant() {
     <div class="robot-hero__carousel" aria-label="机器人型号轮播">
       <button v-for="(robot, index) in robots" :key="robot.id" class="robot-hero__robot" :class="[`is-${roleFor(index)}`, { 'is-active': index === activeIndex }]" type="button" :aria-label="`查看 ${robot.name}`" @mouseenter="selectRobot(index)" @focus="selectRobot(index)" @click="index === activeIndex ? openProduct(robot) : selectRobot(index)">
         <img :src="robot.image" :alt="`${robot.name} 扫地机器人`" draggable="false" />
-        <span class="robot-hero__model">{{ robot.name }} · 查看价格</span>
+        <span class="robot-hero__model">{{ robot.name }} · 查看详情</span>
       </button>
     </div>
 
+    <h1 class="robot-hero__headline">让家的每一处<br />都恰到好处。</h1>
     <div class="robot-hero__copy" aria-live="polite">
       <p class="robot-hero__eyebrow">{{ activeRobot.subtitle }}</p>
-      <h1 :key="activeRobot.name">让家的每一处<br />都有被照顾的秩序。</h1>
       <p>{{ activeRobot.description }}</p>
-      <div class="robot-hero__meter"><span>核心能力</span><i></i><b>{{ activeRobot.stat }}</b></div>
-      <button class="robot-hero__consult" type="button" @click="openProduct(activeRobot)">查看 {{ activeRobot.name }} 价格 <span>→</span></button>
+      <div class="robot-hero__meter"><span>项目目录参考</span><i></i><b>{{ activeRobot.stat }}</b></div>
+      <button class="robot-hero__consult" type="button" @click="openProduct(activeRobot)">查看 {{ activeRobot.name }} 详情 <span>→</span></button>
     </div>
 
     <div class="robot-hero__navigation">
@@ -171,37 +178,19 @@ function activateAssistant() {
   </section>
 
   <section id="robot-lineup" class="robot-lineup" aria-labelledby="robot-lineup-title">
-    <div class="robot-lineup__intro"><p class="eyebrow">SIX WAYS TO CARE</p><h2 id="robot-lineup-title">每一种居住方式，<br />都有一台恰好的机器人。</h2><p>六款模拟产品覆盖静音日常、边角强化、地板护理等不同场景。悬停查看动态反馈，点击任意产品卡即可查看价格与配置。</p></div>
-    <div class="robot-lineup__catalog">
-      <button v-for="(robot, index) in products" :key="robot.id" class="robot-lineup__card" :style="{ '--card-accent': robot.accent, '--card-order': index }" type="button" @mouseenter="selectRobot(robot.heroIndex)" @focus="selectRobot(robot.heroIndex)" @click="openProduct(robot)">
-        <div class="robot-lineup__head"><p>0{{ index + 1 }} / SERIES</p><h3>{{ robot.name }}</h3><b>{{ robot.subtitle }}</b></div>
-         <div class="robot-lineup__image" :class="`robot-lineup__image--shape-${robot.heroIndex}`"><img :src="robot.image" :alt="`${robot.name} 机身细节`" /><span class="robot-lineup__focus-frame" aria-hidden="true"><b>{{ robot.name }}</b></span></div>
-        <div class="robot-lineup__foot"><small>适用：{{ robot.scene }}</small><span>{{ robot.description }}</span><i>查看配置与价格 <strong>→</strong></i></div>
-      </button>
-    </div>
-  </section>
-
-  <Teleport to="body">
-    <div v-if="selectedProduct" class="robot-dialog" role="presentation" @click.self="selectedProduct = null">
-      <section class="robot-dialog__panel" :class="{ 'is-3d': detailMode === '3d' }" role="dialog" aria-modal="true" :aria-labelledby="`product-${selectedProduct.id}`">
-        <button class="robot-dialog__close" type="button" aria-label="关闭产品详情" @click="selectedProduct = null">×</button>
-        <div v-if="detailMode === 'image'" class="robot-dialog__visual" :style="{ '--dialog-accent': selectedProduct.accent }"><img :src="selectedProduct.image" :alt="selectedProduct.name" /></div>
-        <Product3DViewer v-else :model-url="selectedProduct.modelUrl" :product-name="selectedProduct.name" :accent="selectedProduct.accent" :fallback-image="selectedProduct.image" />
-        <div class="robot-dialog__content">
-          <p>ZENMOP / SMART HOME</p><h2 :id="`product-${selectedProduct.id}`">{{ selectedProduct.name }}</h2><b>{{ selectedProduct.subtitle }}</b>
-          <div class="robot-dialog__modes" role="tablist" aria-label="产品展示方式">
-            <button type="button" role="tab" :aria-selected="detailMode === 'image'" :class="{ active: detailMode === 'image' }" @click="detailMode = 'image'">产品图</button>
-            <button type="button" role="tab" :aria-selected="detailMode === '3d'" :class="{ active: detailMode === '3d' }" @click="detailMode = '3d'; emit('usageEvent', 'product_3d_viewed', selectedProduct.id)">3D 效果</button>
-          </div>
-          <span class="robot-dialog__price">¥ {{ selectedProduct.price.toLocaleString('zh-CN') }}</span><small>模拟起售价 · {{ selectedProduct.priceNote }}</small>
-          <p class="robot-dialog__description">{{ selectedProduct.description }}</p>
-          <dl class="robot-dialog__facts"><div><dt>适用场景</dt><dd>{{ selectedProduct.scene }}</dd></div><div><dt>推荐地面</dt><dd>{{ selectedProduct.floor }}</dd></div><div><dt>清洁重点</dt><dd>{{ selectedProduct.care }}</dd></div></dl>
-          <ul><li v-for="feature in selectedProduct.features" :key="feature">{{ feature }}</li></ul>
-          <button class="robot-dialog__consult" type="button" @click="startConsultation">让小智帮我选 →</button>
+    <div class="robot-lineup__intro"><p class="eyebrow">THREE SERIES · NINE ROBOTS</p><h2 id="robot-lineup-title">每一种居住方式，<br />都有一台恰好的机器人。</h2><p>从安静的日常清扫，到复杂空间与地面护理。探索三个系列、九款产品。以下为项目目录参考，待正式资料核实。</p></div>
+    <div class="robot-lineup__series-list">
+      <section v-for="(series, seriesIndex) in productSeries" :id="`series-${series.id}`" :key="series.id" class="robot-lineup__series" :aria-labelledby="`series-${series.id}-title`">
+        <div class="robot-lineup__series-heading"><span>0{{ seriesIndex + 1 }} / 03</span><div><h3 :id="`series-${series.id}-title`">{{ series.name }}</h3><p>{{ series.tagline }} · {{ series.description }}</p></div></div>
+        <div class="robot-lineup__catalog">
+          <button v-for="robot in series.products" :key="robot.id" class="robot-lineup__card" :style="{ '--card-accent': robot.accent }" type="button" @mouseenter="selectRobot(robot.heroIndex)" @focus="selectRobot(robot.heroIndex)" @click="openProduct(robot)">
+            <div class="robot-lineup__image" :class="`robot-lineup__image--shape-${robot.heroIndex}`"><img :src="robot.image" :alt="`${robot.name} 机身细节`" /><span class="robot-lineup__focus-frame" aria-hidden="true"><b>{{ robot.name }}</b></span></div>
+            <div class="robot-lineup__details"><div class="robot-lineup__head"><p>{{ series.name }} / ZENMOP</p><h4>{{ robot.name }}</h4><b>{{ robot.subtitle }}</b></div><div class="robot-lineup__foot"><span>{{ robot.description }}</span><ul><li v-for="feature in robot.features" :key="feature">{{ feature }}</li></ul><small>适用：{{ robot.scene }}</small><i>查看功能与详情 <strong>→</strong></i></div></div>
+          </button>
         </div>
       </section>
     </div>
-  </Teleport>
+  </section>
 </template>
 
 <style scoped>
@@ -251,7 +240,6 @@ function activateAssistant() {
 .robot-lineup { display: block; }.robot-lineup__intro { max-width: 720px; padding: 0; }.robot-lineup__intro h2 { max-width: 650px; }.robot-lineup__catalog { margin-top: 42px; grid-template-columns: repeat(3, minmax(0, 1fr)); }
 .robot-lineup__target { top: 0; left: 0; margin: 0; border-color: rgba(29, 94, 93, .75); border-radius: 0; background: rgba(255, 249, 238, .08); box-shadow: 0 0 0 1px rgba(233, 189, 123, .65), 0 10px 30px rgba(65, 44, 27, .12); animation: none; transition: width .2s cubic-bezier(.2,.8,.2,1), height .2s cubic-bezier(.2,.8,.2,1), border-radius .2s ease, opacity .15s ease; }.robot-lineup__target:not(.is-locked) { border-radius: 2px; }.robot-lineup__target.is-locked { border-radius: 0; background: rgba(245, 255, 252, .04); box-shadow: 0 0 0 2px rgba(58, 132, 129, .2), 0 12px 28px rgba(26, 78, 75, .18); }.robot-lineup__target::before, .robot-lineup__target::after, .robot-lineup__target i, .robot-lineup__target b, .robot-lineup__target em { border-color: #2a7876; }.robot-lineup__target i { width: 6px; height: 6px; background: #d59a60; box-shadow: 0 0 0 4px rgba(213, 154, 96, .16); }.robot-lineup__target.is-locked i { opacity: 0; }.robot-lineup__target span { top: -25px; padding: 4px 7px; background: #234f4e; color: #fff7e9; font-size: 10px; opacity: 0; transition: opacity .15s ease; }.robot-lineup__target.is-locked span { opacity: 1; }
 
-.robot-dialog { position: fixed; z-index: 1000; inset: 0; display: grid; place-items: center; padding: 24px; background: rgba(38, 27, 18, .58); backdrop-filter: blur(12px); }.robot-dialog__panel { width: min(770px, 100%); min-height: 438px; position: relative; overflow: hidden; display: grid; grid-template-columns: minmax(245px, .92fr) 1.08fr; border: 1px solid rgba(255, 248, 236, .55); background: #fffaf1; box-shadow: 0 38px 96px rgba(30, 18, 10, .38); animation: dialog-in .24s ease both; }.robot-dialog__close { width: 37px; height: 37px; position: absolute; z-index: 2; top: 14px; right: 14px; border: 1px solid rgba(57, 40, 26, .2); border-radius: 50%; background: rgba(255, 250, 241, .76); color: #37291f; font-size: 24px; line-height: 1; }.robot-dialog__visual { min-height: 100%; display: grid; place-items: center; overflow: hidden; background: radial-gradient(circle at 50% 44%, #fffaf0 0, color-mix(in srgb, var(--dialog-accent) 30%, #d5c1a3) 70%, #c8ad8d 100%); }.robot-dialog__visual img { width: 93%; max-height: 410px; object-fit: contain; filter: drop-shadow(0 30px 20px rgba(61, 38, 20, .3)); animation: product-float 3.8s ease-in-out infinite; }.robot-dialog__content { padding: clamp(34px, 6vw, 64px) clamp(28px, 5vw, 52px) 36px; color: #30241b; }.robot-dialog__content > p:first-child { margin: 0; color: #977555; font: 11px var(--font-mono); letter-spacing: .12em; }.robot-dialog__content h2 { margin: 10px 0 4px; font: 600 clamp(37px, 5vw, 56px)/1 var(--font-display); }.robot-dialog__content > b { color: #8a614b; font-size: 14px; }.robot-dialog__price { display: block; margin-top: 29px; color: #1e514f; font: 600 clamp(30px, 4vw, 42px)/1 var(--font-mono); letter-spacing: -.06em; }.robot-dialog__content small { display: block; margin-top: 8px; color: #846d5b; font-size: 12px; }.robot-dialog__description { margin: 21px 0 0 !important; color: #705947; font-size: 14px; line-height: 1.8; }.robot-dialog__content ul { margin: 22px 0 0; padding: 0; display: flex; flex-wrap: wrap; gap: 11px; list-style: none; }.robot-dialog__content li { padding: 8px 11px; border: 1px solid rgba(124, 93, 68, .17); border-radius: 999px; color: #594737; font-size: 12px; }.robot-dialog__consult { margin-top: 30px; padding: 12px 17px; border: 0; background: #234d50; color: #fff9ee; font: 600 13px var(--font-ui); letter-spacing: .04em; transition: transform .18s ease, background .18s ease; }.robot-dialog__consult:hover { transform: translateY(-2px); background: #173a3d; }
 .robot-hero__assistant { overflow: visible; }.robot-hero__assistant img { transform-origin: 50% 82%; animation: assistant-idle 4.8s cubic-bezier(.45,0,.25,1) infinite; transition: transform .18s ease, filter .18s ease; }.robot-hero__assistant:hover img { animation-play-state: paused; transform: translateY(-2px) rotate(-4deg) scale(1.08); filter: saturate(1.08) brightness(1.05); }.robot-hero__assistant > i { width: 17px; height: 17px; position: absolute; top: -6px; left: 31px; display: grid; place-items: center; border-radius: 50%; background: #e5b46e; color: #2e241b; font-size: 10px; font-style: normal; box-shadow: 0 0 0 4px rgba(229,180,110,.18); animation: assistant-spark 3.6s ease-in-out infinite; }.robot-hero__assistant:active { transform: translateY(-1px) scale(.98); }
 .robot-lineup__image { position: relative; }.robot-lineup__focus-zone { position: absolute; z-index: 2; left: 50%; top: 52%; transform: translate(-50%, -50%); pointer-events: none; }.robot-lineup__image--shape-0 .robot-lineup__focus-zone { width: 58%; height: 48%; }.robot-lineup__image--shape-1 .robot-lineup__focus-zone { width: 53%; height: 62%; top: 54%; }.robot-lineup__image--shape-2 .robot-lineup__focus-zone { width: 56%; height: 68%; top: 54%; }
 .robot-lineup__focus-frame { position: absolute; z-index: 2; inset: 10px 12px; display: block; border: 1px solid color-mix(in srgb, var(--card-accent) 72%, #245c65); box-shadow: inset 0 0 0 1px rgba(255, 250, 238, .46), 0 8px 20px rgba(39, 62, 58, .08); opacity: 0; pointer-events: none; transition: opacity .2s ease, inset .2s ease; }
@@ -260,13 +248,8 @@ function activateAssistant() {
 .robot-lineup__focus-frame b { position: absolute; left: 11px; top: 0; padding: 6px 9px 5px; background: #234f4e; color: #fff7e9; font: 700 10px var(--font-mono); letter-spacing: .06em; white-space: nowrap; }
 .robot-lineup__card:hover .robot-lineup__focus-frame, .robot-lineup__card:focus-visible .robot-lineup__focus-frame { opacity: 1; inset: 7px 9px; }
 .robot-lineup__card { border: 0; box-shadow: 0 0 0 1px rgba(105,76,48,.1), 0 8px 24px rgba(90,60,32,.055); }.robot-lineup__card.is-targeted { border-color: transparent; box-shadow: 0 13px 35px color-mix(in srgb, var(--card-accent) 17%, transparent); }.robot-lineup__card:hover, .robot-lineup__card:focus-visible { transform: translateY(-6px); }.robot-lineup__card:active { transform: translateY(-3px) scale(.985); transition-duration: 120ms; }.robot-lineup__foot i strong { display: inline-block; transition: transform 180ms ease; }.robot-lineup__card:hover .robot-lineup__foot i strong { transform: translateX(6px); }
-.robot-hero__consult:active, .robot-dialog__consult:active, .topbar-agent-entry:active { transform: scale(.98); transition-duration: 120ms; }
-.robot-dialog__facts { margin: 22px 0 0; display: grid; gap: 12px; }.robot-dialog__facts div { padding: 12px 0; display: grid; grid-template-columns: 78px 1fr; gap: 13px; border-top: 1px solid rgba(124, 93, 68, .14); }.robot-dialog__facts dt { color: #96765b; font: 10px var(--font-mono); letter-spacing: .06em; }.robot-dialog__facts dd { margin: 0; color: #4d3c2f; font: 12px/1.55 var(--font-ui); }
-.robot-dialog__panel.is-3d { width: min(1120px, 100%); grid-template-columns: minmax(0, 1.28fr) minmax(300px, .72fr); }
-.robot-dialog__panel.is-3d .robot-dialog__content { padding-top: clamp(34px, 5vw, 52px); }
-.robot-dialog__modes { margin-top: 24px; display: inline-flex; gap: 3px; padding: 3px; border: 1px solid rgba(124, 93, 68, .18); background: rgba(244, 234, 220, .72); }
-.robot-dialog__modes button { min-width: 76px; padding: 8px 11px; border: 0; background: transparent; color: #876e5c; font: 11px var(--font-ui); cursor: pointer; }
-.robot-dialog__modes button.active { background: #234d50; color: #fff9ee; }
+.robot-hero__consult:active, .topbar-agent-entry:active { transform: scale(.98); transition-duration: 120ms; }
+
 .robot-hero__assistant { width: 190px; min-height: 72px; padding: 6px 15px 6px 6px; gap: 10px; border-radius: 20px; }
 .robot-hero__assistant .robot-hero__assistant-character { width: 60px; height: 60px; position: relative; flex: 0 0 60px; display: block; overflow: hidden; border: 1px solid rgba(255, 243, 223, .72); border-radius: 17px; background: #eee3d0; box-shadow: inset 0 0 0 1px rgba(255,255,255,.24); }
 .robot-hero__assistant .assistant-frame { width: 100%; height: 100%; position: absolute; inset: 0; border: 0; border-radius: 0; object-fit: cover; object-position: center; opacity: 0; transform: none; filter: none; transition: none; }
@@ -292,10 +275,82 @@ function activateAssistant() {
 @keyframes assistant-point-confirm { 0% { opacity: 0; transform: translateX(-5px) scale(.94); } 34% { opacity: 1; transform: translateX(1px) scale(1.04); } 72%, 100% { opacity: 1; transform: translateX(0) scale(1); } }
 @keyframes assistant-idle { 0%, 72%, 100% { transform: translateY(0) rotate(0); } 78% { transform: translateY(-3px) rotate(-3deg); } 84% { transform: translateY(-1px) rotate(3deg); } 90% { transform: translateY(-2px) rotate(-1deg); } } @keyframes assistant-spark { 0%, 68%, 100% { opacity: .45; transform: scale(.78) rotate(0); } 76% { opacity: 1; transform: scale(1.14) rotate(18deg); } 86% { opacity: .7; transform: scale(.94) rotate(-8deg); } } @keyframes reveal-title { from { opacity: .18; transform: translateY(10px); } to { opacity: 1; transform: translateY(0); } } @keyframes target-spin { to { rotate: 360deg; } } @keyframes target-breathe { 50% { opacity: .72; box-shadow: 0 0 0 11px rgba(60, 167, 170, .05), 0 15px 32px rgba(13, 63, 66, .24); } } @keyframes product-float { 50% { transform: translateY(-9px) rotate(-1deg); } } @keyframes dialog-in { from { opacity: 0; transform: translateY(12px) scale(.985); } to { opacity: 1; transform: translateY(0) scale(1); } }
 @media (max-width: 1080px) { .robot-lineup { grid-template-columns: 1fr; }.robot-lineup__intro { max-width: 570px; }.robot-lineup__catalog { grid-template-columns: repeat(3, minmax(0, 1fr)); } }
-@media (max-width: 900px) { .robot-hero__copy { width: min(315px, 44vw); }.robot-hero__robot.is-left { left: 23%; }.robot-hero__robot.is-right { left: 77%; }.robot-lineup__catalog { grid-template-columns: repeat(2, minmax(0, 1fr)); }.robot-dialog__panel { grid-template-columns: .85fr 1.15fr; } }
-@media (max-width: 640px) { .robot-hero { min-height: 700px; }.robot-hero__header { padding: 20px; }.robot-hero__header > span:last-child { display: none; }.robot-hero__ghost { top: 22%; font-size: 24vw; }.robot-hero__robot { width: 260px; height: 260px; bottom: 30%; }.robot-hero__robot.is-center { transform: translateX(-50%) scale(1.22); }.robot-hero__robot.is-left { left: 18%; transform: translateX(-50%) scale(.46); }.robot-hero__robot.is-right { left: 82%; transform: translateX(-50%) scale(.46); }.robot-hero__copy { width: auto; right: 24px; left: 24px; bottom: 93px; }.robot-hero__copy h1 { font-size: 35px; }.robot-hero__copy > p:not(.robot-hero__eyebrow) { max-width: 330px; }.robot-hero__navigation { left: 24px; bottom: 24px; }.robot-hero__assistant { top: 64px; right: 18px; transform: scale(.88); transform-origin: top right; }.robot-hero__discover { right: 24px; bottom: 35px; }.robot-lineup { padding: 64px 20px; }.robot-lineup__catalog { grid-template-columns: 1fr; }.robot-lineup__card { min-height: 366px; }.robot-lineup__target { display: none; }.robot-dialog { padding: 14px; align-items: end; }.robot-dialog__panel, .robot-dialog__panel.is-3d { max-height: calc(100vh - 28px); overflow: auto; grid-template-columns: 1fr; }.robot-dialog__visual { min-height: 245px; }.robot-dialog__visual img { max-height: 240px; }.robot-dialog__content { padding: 29px 25px 31px; } }
+@media (max-width: 900px) { .robot-hero__copy { width: min(315px, 44vw); }.robot-hero__robot.is-left { left: 23%; }.robot-hero__robot.is-right { left: 77%; }.robot-lineup__catalog { grid-template-columns: repeat(2, minmax(0, 1fr)); } }
+@media (max-width: 640px) { .robot-hero { min-height: 700px; }.robot-hero__header { padding: 20px; }.robot-hero__header > span:last-child { display: none; }.robot-hero__ghost { top: 22%; font-size: 24vw; }.robot-hero__robot { width: 260px; height: 260px; bottom: 30%; }.robot-hero__robot.is-center { transform: translateX(-50%) scale(1.22); }.robot-hero__robot.is-left { left: 18%; transform: translateX(-50%) scale(.46); }.robot-hero__robot.is-right { left: 82%; transform: translateX(-50%) scale(.46); }.robot-hero__copy { width: auto; right: 24px; left: 24px; bottom: 93px; }.robot-hero__copy h1 { font-size: 35px; }.robot-hero__copy > p:not(.robot-hero__eyebrow) { max-width: 330px; }.robot-hero__navigation { left: 24px; bottom: 24px; }.robot-hero__assistant { top: 64px; right: 18px; transform: scale(.88); transform-origin: top right; }.robot-hero__discover { right: 24px; bottom: 35px; }.robot-lineup { padding: 64px 20px; }.robot-lineup__catalog { grid-template-columns: 1fr; }.robot-lineup__card { min-height: 366px; }.robot-lineup__target { display: none; } }
 /* Keep each catalog variant visible in every presentation surface. */
 .robot-hero__robot img,
-.robot-lineup__image img,
-.robot-dialog__visual img { filter: drop-shadow(0 24px 18px rgba(43, 25, 11, .24)); }
+.robot-lineup__image img { filter: drop-shadow(0 24px 18px rgba(43, 25, 11, .24)); }
+
+/* The full-height opening scene stays in place while the collection covers it. */
+.robot-hero { min-height: 100svh; position: sticky; top: 0; z-index: 0; background: #e9d7bc var(--home-image) center/cover no-repeat; color: #493326; }
+.robot-hero::after { background: linear-gradient(90deg, rgba(255, 247, 231, .72), rgba(255, 247, 231, .38) 27%, transparent 53%); pointer-events: none; }
+.robot-hero__wash { display: none; }
+.robot-hero__grain { opacity: .035; }
+.robot-hero__ghost, .robot-hero__header { display: none; }
+.robot-hero__headline { position: absolute; z-index: 6; top: clamp(112px, 14vh, 176px); left: clamp(24px, 5vw, 88px); margin: 0; color: #183d36; font: 650 clamp(42px, 4.3vw, 76px)/1.22 var(--font-display); letter-spacing: .035em; text-shadow: none; }
+.robot-hero__copy { width: min(390px, 32vw); left: clamp(24px, 5vw, 88px); bottom: clamp(96px, 12vh, 140px); }
+.robot-hero__eyebrow { color: #21473d; font: 700 15px/1.4 var(--font-ui); letter-spacing: .12em; text-shadow: none; }
+.robot-hero__copy > p:not(.robot-hero__eyebrow) { color: #203b32; font-size: clamp(17px, 1.25vw, 20px); font-weight: 550; line-height: 1.8; text-shadow: none; }
+.robot-hero__meter, .robot-hero__meter b { color: #294a3e; font-size: 13px; font-weight: 650; text-shadow: none; }
+.robot-hero__meter i { background: linear-gradient(90deg, #8d6a4d, rgba(92, 64, 41, .2)); }
+.robot-hero__consult { color: #183d36; border: 0; font-size: 17px; font-weight: 700; text-shadow: none; }
+.robot-hero__consult span, .robot-hero__discover span { color: #294a3e; }
+.robot-hero__navigation button { border-color: rgba(83, 58, 36, .54); background: rgba(255, 248, 234, .56); color: #4e3525; }
+.robot-hero__discover { color: #183d36; font-weight: 700; text-shadow: none; }
+.robot-hero__assistant { top: 105px; border-color: rgba(116, 83, 55, .35); background: rgba(255, 249, 237, .85); color: #533d2a; }
+.robot-hero__assistant:hover { background: #fffaf0; }
+.robot-hero__assistant .robot-hero__assistant-copy, .robot-hero__assistant .robot-hero__assistant-copy b, .robot-hero__assistant .robot-hero__assistant-copy small { color: #533d2a; }
+.robot-hero__model { color: #513928; }
+.robot-lineup { z-index: 1; margin-top: 0; padding: clamp(72px, 9vw, 128px) clamp(24px, 6vw, 104px) 130px; position: relative; display: block; background: #eee2d1; color: #33271e; border-radius: 0; box-shadow: 0 -14px 36px rgba(66, 45, 28, .12); scroll-margin-top: 86px; }
+.robot-lineup::before { display: none; }
+.robot-lineup__intro { max-width: 750px; }
+.robot-lineup__intro .eyebrow { color: #88674e; }
+.robot-lineup__intro h2 { color: #38291e; }
+.robot-lineup__intro > p:not(.eyebrow) { color: #765d49; }
+.robot-lineup__series-list { max-width: 1180px; margin: clamp(56px, 7vw, 94px) auto 0; display: grid; gap: clamp(58px, 8vw, 106px); }
+.robot-lineup__series { padding-top: 22px; display: block; border-top: 1px solid rgba(104, 73, 48, .22); scroll-margin-top: 108px; }
+.robot-lineup__series-heading { margin-bottom: 26px; display: flex; align-items: baseline; gap: 24px; }
+.robot-lineup__series-heading > span { color: #9b7455; font: 11px var(--font-mono); letter-spacing: .14em; }
+.robot-lineup__series-heading h3 { margin: 0 0 6px; color: #38291e; font: 600 clamp(28px, 2.6vw, 38px)/1.2 var(--font-display); }
+.robot-lineup__series-heading p { margin: 0; color: #806854; font: 13px/1.65 var(--font-ui); }
+.robot-lineup__catalog { max-width: none; margin: 0; display: grid; grid-template-columns: 1fr; gap: 18px; }
+.robot-lineup__card { min-width: 0; min-height: 250px; padding: 0; display: grid; grid-template-columns: minmax(220px, 34%) 1fr; align-items: stretch; overflow: hidden; border: 1px solid rgba(109, 80, 53, .12); border-radius: 24px; background: #f7eee1; box-shadow: 0 10px 27px rgba(87, 61, 39, .07); }
+.robot-lineup__card:hover, .robot-lineup__card:focus-visible { transform: translateY(-5px); background: #fbf4e9; box-shadow: 0 20px 40px rgba(87, 61, 39, .14); }
+.robot-lineup__image { height: 100%; min-height: 250px; margin: 0; position: relative; overflow: visible; background: radial-gradient(ellipse at 50% 72%, #dfc7a9 0, #eadac4 38%, #f4eadb 78%); }
+.robot-lineup__image::after { content: ''; position: absolute; right: 18%; bottom: 10%; left: 18%; height: 20px; border-radius: 50%; background: rgba(78, 54, 35, .18); filter: blur(13px); }
+.robot-lineup__image img { width: 68.9%; height: 100%; margin: 0 auto; padding: 16px 0; position: relative; z-index: 1; object-fit: contain; transform: translateY(-5px) scale(.9); filter: drop-shadow(0 17px 14px rgba(67, 45, 28, .19)); animation: none; }
+.robot-lineup__card:hover .robot-lineup__image img, .robot-lineup__card:focus-visible .robot-lineup__image img { transform: translateY(-10px) scale(.96); }
+.robot-lineup__focus-frame { inset: 18px; border-radius: 16px; }
+.robot-lineup__card:hover .robot-lineup__focus-frame, .robot-lineup__card:focus-visible .robot-lineup__focus-frame { inset: 14px; }
+.robot-lineup__details { min-width: 0; padding: clamp(27px, 3.5vw, 50px); display: flex; flex-direction: column; justify-content: center; }
+.robot-lineup__head { min-height: 0; padding: 0; background: transparent; }
+.robot-lineup__head h4 { margin: 8px 0 5px; color: #38291e; font: 600 clamp(30px, 3.5vw, 46px)/1.12 var(--font-display); }
+.robot-lineup__head b { color: #8b6244; }
+.robot-lineup__foot { min-height: 0; padding: 0; background: transparent; }
+.robot-lineup__foot > span { margin-top: 17px; color: #6b5543; font-size: 14px; line-height: 1.75; }
+.robot-lineup__foot ul { margin: 16px 0 0; padding: 0; display: flex; flex-wrap: wrap; gap: 8px; list-style: none; }
+.robot-lineup__foot li { padding: 6px 10px; border: 1px solid rgba(126, 89, 59, .2); border-radius: 999px; color: #74543c; font-size: 11px; }
+.robot-lineup__foot small { margin-top: 15px; color: #8b725d; }
+.robot-lineup__foot i { margin-top: 20px; color: #684630; }
+@media (max-width: 900px) {
+  .robot-hero__copy { width: min(310px, 40vw); }
+  .robot-lineup__card { grid-template-columns: minmax(210px, 34%) 1fr; }
+}
+@media (max-width: 640px) {
+  .robot-hero { min-height: 100svh; }
+  .robot-hero__headline { top: 125px; left: 22px; font-size: clamp(31px, 8.5vw, 42px); }
+  .robot-hero__copy { width: auto; right: 22px; bottom: 90px; left: 22px; }
+  .robot-hero__assistant { top: 226px; }
+  .robot-hero__model { display: none; }
+  .robot-hero__robot { bottom: 31%; }
+  .robot-lineup { padding: 68px 20px 90px; }
+  .robot-lineup__series { scroll-margin-top: 120px; }
+  .robot-lineup__series-heading { gap: 12px; }
+  .robot-lineup__card { grid-template-columns: 1fr; }
+  .robot-lineup__image { height: 205px; min-height: 205px; }
+  .robot-lineup__details { padding: 24px 25px 28px; }
+}
+@media (prefers-reduced-motion: reduce) {
+  .robot-lineup__card, .robot-lineup__image img, .robot-lineup__focus-frame { transition-duration: .01ms; }
+}
 </style>

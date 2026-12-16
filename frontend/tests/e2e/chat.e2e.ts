@@ -54,10 +54,11 @@ test('submits a message through the real Docker API stack', async ({ page }) => 
   // Reloading and re-entering the desk must restore the persisted transcript
   // and place only the conversation viewport at its latest message.
   await page.reload()
-  await page.getByRole('button', { name: /小智问答/ }).last().click()
+  await page.getByRole('button', { name: '向小智发起智能诊断' }).click()
   await expect(page.getByText('Deterministic test response: verify browser-to-api integration')).toBeVisible()
   await expect.poll(async () => (await conversationScrollState(page)).atBottom).toBe(true)
   expect((await conversationScrollState(page)).windowY).toBe(0)
+  await page.screenshot({ path: test.info().outputPath('restored-conversation.png') })
 
   const secondStreamResponse = page.waitForResponse(
     response => response.url().endsWith('/api/v1/chat/stream') && response.request().method() === 'POST',

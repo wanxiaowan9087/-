@@ -1,5 +1,7 @@
 import { describe, expect, it } from 'vitest'
-import { mergeProductRecommendations } from './product-recommendation-fallback'
+import { featureGuide, products } from './product-catalog'
+import { robotModels } from './robotModels'
+import { catalogRecommendationCards, mergeProductRecommendations, productPresentations } from './product-recommendation-fallback'
 
 describe('mergeProductRecommendations', () => {
   it('hydrates historical answers that named canonical model codes before cards were persisted', () => {
@@ -32,5 +34,64 @@ describe('mergeProductRecommendations', () => {
 
   it('does not infer a card from an ambiguous nickname without a model code', () => {
     expect(mergeProductRecommendations([], '我喜欢皓月这个名字。')).toEqual([])
+  })
+})
+
+describe('product catalog consistency', () => {
+  it('uses one canonical name, subtitle and dedicated GLB for each of the six models', () => {
+    expect(products).toHaveLength(9)
+    expect(new Set(products.map(p => p.modelUrl)).size).toBe(9)
+    for (const product of products.filter(item => !item.guide)) {
+      const { id, name, subtitle, modelUrl } = product
+      expect(productPresentations[id]).toMatchObject({ name, subtitle, imageKey: 'robot-' + id })
+      expect(product).not.toHaveProperty('price')
+      expect([product.stat, product.description].join(' ')).not.toMatch(/[¥￥㎡]|平方米/)
+      expect(modelUrl).toBe(robotModels[id])
+      for (const feature of product.features) {
+        const [use, limit] = featureGuide[feature]
+        expect(use.length).toBeGreaterThan(4)
+        expect(limit.length).toBeGreaterThan(4)
+      }
+      expect(modelUrl).toBe('/models/' + id + '.glb')
+      expect(mergeProductRecommendations([], id.toUpperCase()).map(item => item.productId)).toEqual([id])
+    }
+    expect(Object.keys(productPresentations)).toHaveLength(6)
+    for (const product of products.filter(item => item.guide)) {
+      expect(productPresentations[product.id]).toBeUndefined()
+      expect(product.image).toBe('/models/posters/' + product.id + '.png')
+      expect(product.modelUrl).toBe('/models/' + product.id + '.glb')
+      expect(product.guide?.use).toBeTruthy()
+      expect(product.guide?.maintenance).toBeTruthy()
+      expect(product.features.every(feature => featureGuide[feature])).toBe(true)
+    }
+    expect(productPresentations['m6-mini'].subtitle).toBe('公寓轻巧扫拖')
+    expect(mergeProductRecommendations([], 'S8-ECHO X9-COMB M6-SPOT')).toEqual([])
+  })
+})
+
+describe('catalogRecommendationCards', () => {
+  const incoming = {
+    productId: 'x9-edge', imageKey: 'robot-x9-edge', imageUrl: 'https://invalid.example/image.png',
+    name: '切勿透传', price: 1234, highlights: ['毫米级避障', '支持自动上下水'],
+    reason: '早鸟价1234元，覆盖220平方米', score: 0.98,
+  }
+
+  it('uses only the approved catalog presentation without mutating historical or SSE data', () => {
+    const cards = catalogRecommendationCards([incoming, incoming])
+    expect(cards).toEqual([{
+      productId: 'x9-edge', imageKey: 'robot-x9-edge', name: 'X9 Edge',
+      image: products.find(p => p.id === 'x9-edge')!.image, subtitle: '边角强化清洁',
+      features: ['贴边清洁', '障碍物避让'],
+    }])
+    expect(incoming.reason).toBe('早鸟价1234元，覆盖220平方米')
+  })
+
+  it('drops wrong image keys, unknown and concept IDs but accepts a missing image key', () => {
+    expect(catalogRecommendationCards([
+      { ...incoming, imageKey: 'robot-m6-mini' },
+      { ...incoming, productId: 'constructor', imageKey: null },
+      ...['s8-echo', 'x9-comb', 'm6-spot'].map(productId => ({ ...incoming, productId, imageKey: 'robot-' + productId })),
+    ])).toEqual([])
+    expect(catalogRecommendationCards([{ ...incoming, imageKey: null }])).toHaveLength(1)
   })
 })

@@ -1,11 +1,16 @@
 <script setup lang="ts">
 /* global document, window, IntersectionObserver, HTMLElement, File, HTMLInputElement, URL, DragEvent */
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
+import defaultAvatarUrl from './assets/default-avatar.svg'
 import { useChatStore } from './stores/chat'
 import { mockPreview } from './features/chat/mock-data'
 import RobotHero from './features/chat/RobotHero.vue'
+import ProductDetailPage from './features/chat/ProductDetailPage.vue'
+import { useProductRoute } from './features/chat/use-product-route'
+import { isRecommendationProduct } from './features/chat/product-catalog'
 import ProductRecommendations from './features/chat/ProductRecommendations.vue'
-import { toAssistantParagraphs } from './features/chat/content-redaction'
+import ChatModelReference from './features/chat/ChatModelReference.vue'
+import AssistantAnswer from './features/chat/AssistantAnswer.vue'
 import { mergeProductRecommendations } from './features/chat/product-recommendation-fallback'
 import {
   commitSessionMessages,
@@ -17,6 +22,7 @@ import {
   type SessionRequestTokens,
 } from './features/chat/session-cache'
 import { ApiClientError, createAgentApi } from './api/client'
+import { authErrorText } from './features/auth/errors'
 import type { AuthSession, AuthUser, ChatRequest, KnowledgeFile, LegalDocument, Memory, Message, ReviewDecision, ReviewTask, Session } from './api/contracts'
 import { toProductRecommendationView } from './stores/chat'
 import {
@@ -30,6 +36,7 @@ import {
 const chat = useChatStore()
 const isOverlay = computed(() => ['empty', 'error'].includes(chat.previewState))
 const draft = ref('')
+const suggestedSku = ref('')
 const submittedQuestion = ref('')
 const activeAbortController = ref<InstanceType<typeof globalThis.AbortController> | null>(null)
 type ProtectedAction = { type: 'agent' } | { type: 'product'; productId: string }
@@ -50,7 +57,6 @@ const authLoading = ref(true)
 const authSubmitting = ref(false)
 const authDialogOpen = ref(false)
 const pendingAuthAction = ref<ProtectedAction | null>(null)
-const requestedProductId = ref<string | null>(null)
 const authMode = ref<'login' | 'register' | 'reset'>('login')
 const loginScope = ref<'user' | 'admin'>('user')
 const authError = ref<string | null>(null)
@@ -99,7 +105,23 @@ const cancelDialogOpen = ref(false)
 const sessionToDelete = ref<Session | null>(null)
 const sessionDeleting = ref(false)
 const currentView = ref<'showcase' | 'agent' | 'admin'>('showcase')
-const defaultAvatarUrl = 'https://images.unsplash.com/photo-1534528741775-53994a69daeb?auto=format&fit=crop&w=160&q=80'
+const { product: activeProduct, open: openRecommendedProduct, close: closeProduct } = useProductRoute({
+  authenticated: () => Boolean(authUser.value && accessToken.value),
+  restoring: () => authLoading.value,
+  requestAccess: requestProductAccess,
+  onView: id => recordProductUsageEvent('product_detail_viewed', id),
+})
+const showcaseActive = ref('top')
+function syncShowcaseNavigation() {
+  if (activeProduct.value || currentView.value !== 'showcase') return
+  const threshold = globalThis.scrollY + globalThis.innerHeight * .3
+  let active = 'top'
+  for (const id of ['robot-lineup', 'series-s8', 'series-x9', 'series-m6']) {
+    const section = document.getElementById(id)
+    if (section && section.getBoundingClientRect().top + globalThis.scrollY <= threshold) active = id
+  }
+  showcaseActive.value = active
+}
 const api = createAgentApi({
   baseUrl: import.meta.env.VITE_API_BASE_URL || '/api/v1',
   accessToken: () => accessToken.value,
@@ -155,7 +177,7 @@ function observeReveals() {
 async function scrollConversationToEnd() {
   await nextTick()
   const stage = readConversationStage()
-  if (!stage) return
+  if (activeProduct.value || !stage) return
   // Scroll only the conversation viewport.  Updating scrollTop directly is
   // deliberate: repeatedly starting smooth animations for every SSE delta
   // causes the visible “page shake” reported by users.
@@ -170,14 +192,14 @@ function scheduleConversationScroll(force = false) {
     scrollFrame = 0
     await nextTick()
     const stage = readConversationStage()
-    if (!stage || !followConversation) return
+    if (activeProduct.value || !stage || !followConversation) return
     stage.scrollTop = stage.scrollHeight
   })
 }
 
 function updateConversationFollowState() {
   const stage = conversationStageElement
-  if (!stage) return
+  if (activeProduct.value || !stage) return
   followConversation = shouldFollowConversation({
     scrollTop: stage.scrollTop,
     clientHeight: stage.clientHeight,
@@ -246,6 +268,8 @@ watch(
 )
 
 onMounted(() => {
+  globalThis.addEventListener('scroll', syncShowcaseNavigation, { passive: true })
+  syncShowcaseNavigation()
   void restoreAuthentication()
   if (!('IntersectionObserver' in window)) {
     observeReveals()
@@ -266,6 +290,7 @@ onMounted(() => {
 })
 
 onBeforeUnmount(() => {
+  globalThis.removeEventListener('scroll', syncShowcaseNavigation)
   revealObserver?.disconnect()
   if (scrollFrame) globalThis.cancelAnimationFrame(scrollFrame)
   unbindConversationScroll()
@@ -353,8 +378,7 @@ function acceptAuthentication(session: AuthSession) {
   } else if (action?.type === 'agent') {
     openAgentDesk()
   } else if (action?.type === 'product') {
-    requestedProductId.value = action.productId
-    void nextTick(() => { requestedProductId.value = null })
+    openRecommendedProduct(action.productId)
   }
   void nextTick(() => observeReveals())
 }
@@ -392,7 +416,7 @@ async function submitAuthentication() {
     }
     acceptAuthentication(session)
   } catch (error) {
-    authError.value = error instanceof Error ? error.message : '身份验证失败，请稍后重试。'
+    authError.value = authErrorText(error, authMode.value === 'login' ? 'login' : 'check')
   } finally {
     authSubmitting.value = false
   }
@@ -422,7 +446,7 @@ async function sendAuthenticationCode() {
     const result = await api.sendSmsCode({ phone: authForm.value.phone, purpose: authMode.value === 'reset' ? 'password_reset' : 'register' })
     beginSmsCountdown(result.retry_after_seconds)
   } catch (error) {
-    authError.value = error instanceof Error ? error.message : '验证码发送失败，请稍后重试。'
+    authError.value = authErrorText(error, 'send')
   } finally {
     smsSending.value = false
   }
@@ -536,6 +560,7 @@ function signOut() {
 }
 
 function resetConversation() {
+  suggestedSku.value = ''
   chat.clearDisplayTimer()
   chat.$reset()
   submittedQuestion.value = ''
@@ -664,7 +689,7 @@ function openAdminSection(section: 'knowledge' | 'reviews') {
   adminSection.value = section
   chat.closeNav()
   if (section === 'knowledge') void refreshKnowledgeFiles()
-  else void refreshReviews()
+  else if (section === 'reviews') void refreshReviews()
 }
 
 async function refreshReviews() {
@@ -731,17 +756,30 @@ function openShowcase() {
   globalThis.scrollTo({ top: 0, behavior: 'smooth' })
 }
 
-function openRecommendedProduct(productId: string) {
-  requestedProductId.value = productId
-  currentView.value = 'showcase'
-  chat.closeNav()
-  void nextTick(() => {
-    document.querySelector('#robot-lineup')?.scrollIntoView({ behavior: 'smooth', block: 'start' })
+function consultProduct() {
+  const id = activeProduct.value?.id
+  if (!id || !isRecommendationProduct(id)) return
+  const sku = id.toUpperCase()
+  closeProduct(() => {
+    suggestedSku.value = ''
+    if (!draft.value && chat.previewState !== 'loading') draft.value = `我想了解 ${sku}，`
+    else if (!draft.value.includes(sku)) suggestedSku.value = sku
+    if (currentView.value !== 'agent') openAgentDesk()
+    void nextTick(() => document.querySelector<HTMLElement>('.composer textarea')?.focus({ preventScroll: true }))
   })
 }
 
+function addConsultationModel() {
+  draft.value = `关于 ${suggestedSku.value}：${draft.value}`
+  suggestedSku.value = ''
+  document.querySelector<HTMLElement>('.composer textarea')?.focus({ preventScroll: true })
+}
+
+watch(() => chat.sessionId, () => { suggestedSku.value = '' })
+
 function recordProductUsageEvent(eventType: 'product_detail_viewed' | 'product_3d_viewed', productId: string) {
   if (!accessToken.value) return
+  if (!isRecommendationProduct(productId)) return
   void api.recordUsageEvent({ event_type: eventType, product_id: productId }).catch(() => {
     // Usage analytics are best-effort and must never block product browsing.
   })
@@ -844,6 +882,7 @@ function reviewReasonLabel(reason: string): string {
 }
 
 async function sendMessage() {
+  suggestedSku.value = ''
   const content = draft.value.trim()
   if (!content) return
   if (!accessToken.value) {
@@ -1087,9 +1126,8 @@ async function retryLastMessage() {
 async function cancelActiveRun() {
   if (!chat.runId) return
   try {
-    await api.cancelRun(chat.runId)
-    activeAbortController.value?.abort()
-    chat.markCancellationRequested()
+    const result = await api.cancelRun(chat.runId)
+    if (result.status === 'cancellation_requested') chat.markCancellationRequested()
   } catch (error) {
     if (error instanceof ApiClientError && error.status === 401) {
       expireAuthentication({ type: 'agent' })
@@ -1111,19 +1149,14 @@ async function confirmCancelActiveRun() {
 </script>
 
 <template>
-  <div class="app-shell" :class="{ 'nav-open': chat.navOpen, 'app-shell--agent': currentView === 'agent' }">
-    <aside class="sidebar" :class="{ 'sidebar--showcase': currentView === 'showcase' }" :aria-label="currentView === 'showcase' ? '产品导航' : '会话导航'">
-      <template v-if="currentView === 'showcase'">
-        <div class="showcase-brand"><span class="showcase-brand__mark">Z</span><div><b>ZENMOP</b><small>SMART HOME CARE</small></div></div>
-        <p class="showcase-nav__label">产品展厅</p>
-        <nav class="showcase-nav" aria-label="产品展厅导航">
-          <a href="#robot-lineup"><span>01</span> 全系产品</a>
-          <a href="#robot-lineup"><span>02</span> 清洁方案</a>
-          <button type="button" @click="openAgentDesk"><span>03</span> 问问小智</button>
-        </nav>
-        <div class="showcase-aside__footer"><p>为生活留白，<br />把清洁交给秩序。</p><button type="button" @click="openAgentDesk">进入智能问答 <span>→</span></button></div>
-      </template>
-      <template v-else-if="currentView === 'agent'">
+  <ProductDetailPage
+    v-if="activeProduct" :key="activeProduct.id" :product="activeProduct" :from-chat="currentView === 'agent'"
+    @back="closeProduct()" @consult="consultProduct" @select="openRecommendedProduct"
+    @view-model="recordProductUsageEvent('product_3d_viewed', $event)"
+  />
+  <div v-show="!activeProduct" class="app-shell" :class="{ 'nav-open': chat.navOpen, 'app-shell--agent': currentView === 'agent', 'app-shell--showcase': currentView === 'showcase' }">
+    <aside v-if="currentView !== 'showcase'" class="sidebar" aria-label="会话导航">
+      <template v-if="currentView === 'agent'">
       <button class="showcase-return" type="button" @click="openShowcase"><span>←</span> 返回产品展厅</button>
       <div class="brand-lockup"><span class="brand-mark">智</span><span>小智问答</span><small>AGENT DESK</small></div>
       <button class="new-session" type="button" @click="resetConversation"><span>＋</span>新建会话 <kbd>⌘ K</kbd></button>
@@ -1147,15 +1180,20 @@ async function confirmCancelActiveRun() {
       </template>
     </aside>
 
-    <main class="workspace" :class="{ 'workspace--agent': currentView === 'agent', 'workspace--admin': currentView === 'admin' }">
+    <main class="workspace" :class="{ 'workspace--agent': currentView === 'agent', 'workspace--admin': currentView === 'admin', 'workspace--showcase': currentView === 'showcase' }">
       <header v-if="currentView === 'showcase'" class="topbar topbar--showcase">
-        <div class="crumb"><span>ZENMOP /</span> 智能清洁产品展厅 <em>2026 COLLECTION</em></div>
+        <a class="showcase-top-brand" href="#top" aria-label="ZENMOP 首页"><span>Z</span><b>ZENMOP</b><small>让清洁回归宁静</small></a>
+        <nav class="showcase-top-nav" aria-label="产品导航">
+          <a href="#robot-lineup" :class="{ 'is-active': showcaseActive === 'robot-lineup' }" :aria-current="showcaseActive === 'robot-lineup' ? 'location' : undefined"><span>探索全系</span></a>
+          <a href="#series-s8" :class="{ 'is-active': showcaseActive === 'series-s8' }" :aria-current="showcaseActive === 'series-s8' ? 'location' : undefined"><span>S8 系列</span></a>
+          <a href="#series-x9" :class="{ 'is-active': showcaseActive === 'series-x9' }" :aria-current="showcaseActive === 'series-x9' ? 'location' : undefined"><span>X9 系列</span></a>
+          <a href="#series-m6" :class="{ 'is-active': showcaseActive === 'series-m6' }" :aria-current="showcaseActive === 'series-m6' ? 'location' : undefined"><span>M6 系列</span></a>
+        </nav>
         <div class="header-actions">
-          <span class="secure-dot">{{ authLoading ? '正在检查登录' : '服务已就绪' }}</span>
           <button v-if="!authUser" class="topbar-login-entry" type="button" @click="openAuthDialog()">登录 / 注册</button>
-          <button v-else type="button" class="avatar" :aria-label="`${authUser.nickname}，打开个人资料`" @click="openProfile"><img :src="authUser.avatar_url" :alt="`${authUser.nickname}的头像`" /><span>{{ userInitial }}</span></button>
+          <button v-else type="button" class="avatar" :aria-label="`${authUser.nickname}，打开个人资料`" @click="openProfile"><img :src="authUser.avatar_url || defaultAvatarUrl" :alt="`${authUser.nickname}的头像`" /><span>{{ userInitial }}</span></button>
           <button v-if="isAdmin" class="topbar-login-entry" type="button" @click="openAdminDesk">管理台</button>
-          <button class="topbar-agent-entry" type="button" @click="openAgentDesk">小智问答 <span>→</span></button>
+          <button class="topbar-agent-entry" type="button" @click="openAgentDesk">问问小智 <span>→</span></button>
         </div>
       </header>
       <header v-else-if="currentView === 'agent'" class="topbar">
@@ -1164,7 +1202,7 @@ async function confirmCancelActiveRun() {
         <div class="header-actions"><span class="secure-dot">已登录</span><button type="button" class="avatar" :aria-label="`${authUser?.nickname || '用户'}，打开个人资料`" @click="openProfile"><img :src="authUser?.avatar_url || defaultAvatarUrl" :alt="`${authUser?.nickname || '用户'}的头像`" /><span>{{ userInitial }}</span></button></div>
       </header>
 
-      <RobotHero v-if="currentView === 'showcase'" :authenticated="Boolean(authUser)" :requested-product-id="requestedProductId" @consult="openAgentDesk" @auth-required="requestProductAccess" @usage-event="recordProductUsageEvent" />
+      <RobotHero v-if="currentView === 'showcase'" @consult="openAgentDesk" @select="openRecommendedProduct" />
       <template v-else-if="currentView === 'agent'">
       <section id="agent-desk" class="stage" aria-label="聊天工作区">
         <div class="thread-head" data-reveal><div><p class="eyebrow">CASE · {{ mockPreview.caseId }}</p><h1>{{ mockPreview.title }}</h1><p>{{ mockPreview.summary }}</p></div><button class="trace-link" type="button"><span>◉</span>运行追踪 <b>{{ chat.runId || '尚未运行' }}</b><i>↗</i></button></div>
@@ -1178,15 +1216,16 @@ async function confirmCancelActiveRun() {
             <time>{{ new Date(message.created_at).toLocaleString('zh-CN', { hour: '2-digit', minute: '2-digit' }) }}</time>
           </div>
           <p v-if="message.role === 'user'">{{ message.content }}</p>
-          <section v-else class="answer-card"><p v-for="(paragraph, index) in toAssistantParagraphs(message.content)" :key="`${message.id}:${index}`">{{ paragraph }}</p></section>
+          <AssistantAnswer v-else :content="message.content" />
+          <ChatModelReference v-if="message.role === 'user'" :question="message.content" @select="openRecommendedProduct" />
           <section v-if="messageCitations(message).length" class="sources">
             <div class="sources-head"><span>依据资料</span><small>{{ messageCitations(message).length }} 条可定位引用</small></div>
             <div class="source-grid"><button v-for="citation in messageCitations(message)" :key="`${message.id}:${citation.document_id}`" class="source-card" type="button"><span class="source-index">#</span><div><b>{{ citation.title }}</b><p>{{ citation.page ? `第 ${citation.page} 页` : '知识库资料' }}</p></div><i>↗</i></button></div>
           </section>
-          <ProductRecommendations :recommendations="messageRecommendations(message)" @select="openRecommendedProduct" />
+          <ProductRecommendations v-if="message.role === 'assistant'" :recommendations="messageRecommendations(message)" @select="openRecommendedProduct" />
         </article>
 
-        <article v-if="submittedQuestion" class="message customer" data-reveal><div class="message-meta"><span class="message-avatar user"><img :src="authUser?.avatar_url || defaultAvatarUrl" :alt="`${authUser?.nickname || '用户'}的头像`" /><i>{{ userInitial }}</i></span><b>{{ authUser?.nickname || '用户' }}</b><time>刚刚</time></div><p>{{ submittedQuestion }}</p></article>
+        <article v-if="submittedQuestion" class="message customer" data-reveal><div class="message-meta"><span class="message-avatar user"><img :src="authUser?.avatar_url || defaultAvatarUrl" :alt="`${authUser?.nickname || '用户'}的头像`" /><i>{{ userInitial }}</i></span><b>{{ authUser?.nickname || '用户' }}</b><time>刚刚</time></div><p>{{ submittedQuestion }}</p><ChatModelReference :question="submittedQuestion" @select="openRecommendedProduct" /></article>
 
         <article v-if="chat.runId" class="message agent" data-reveal :class="{ withheld: Boolean(chat.review) }">
           <div class="message-meta"><span class="message-avatar bot">智</span><b>小智</b><span class="model-chip">{{ chat.previewState === 'loading' ? '正在生成' : chat.review ? '暂时无法确认' : chat.runOutcome === 'cancelled' ? '已取消' : '已完成' }}</span><time>刚刚</time></div>
@@ -1194,7 +1233,7 @@ async function confirmCancelActiveRun() {
             <div class="withheld-seal" aria-hidden="true"><span></span><span></span><span></span></div>
             <div><p class="eyebrow">INFORMATION REQUIRED</p><h2>现有信息不足</h2><p>我暂时无法给出可靠结论。请补充更具体的问题、产品型号或使用场景。</p></div>
           </section>
-          <section v-else-if="chat.displayAssistantText || chat.assistantText || chat.runOutcome === 'completed'" class="answer-card" aria-live="polite"><p v-for="(paragraph, index) in toAssistantParagraphs(chat.displayAssistantText || chat.assistantText || '回答已生成。')" :key="`stream:${index}`">{{ paragraph }}</p></section>
+          <AssistantAnswer v-else-if="chat.displayAssistantText || chat.assistantText || chat.runOutcome === 'completed'" :content="chat.displayAssistantText || chat.assistantText || '回答已生成。'" aria-live="polite" />
           <section v-else class="tool-card"><div class="tool-top"><span class="tool-icon">↻</span><div><b>{{ chat.runOutcome === 'cancelled' ? '本次运行已取消' : '小智正在思考' }}</b><small>{{ chat.runOutcome === 'cancelled' ? '已通知服务端停止执行，候选内容不会发布。' : '正在整理相关资料并核对信息' }}</small></div><span class="tool-ok">{{ chat.runOutcome === 'cancelled' ? '已取消' : '处理中' }}</span></div></section>
           <section v-if="chat.citations.length" class="sources"><div class="sources-head"><span>依据资料</span><small>{{ chat.citations.length }} 条可定位引用</small></div><div class="source-grid"><button v-for="(citation, index) in chat.citations" :key="`${citation.documentVersion}:${citation.chunkId}`" class="source-card" type="button"><span class="source-index">{{ String(index + 1).padStart(2, '0') }}</span><div><b>{{ citation.title }}</b><p>{{ citation.locator }}</p></div><i>↗</i></button></div></section>
           <ProductRecommendations :recommendations="activeProductRecommendations" @select="openRecommendedProduct" />
@@ -1208,7 +1247,12 @@ async function confirmCancelActiveRun() {
           <button v-if="chat.previewState === 'error' && chat.userMessageId" type="button" @click="retryLastMessage">重试本次运行</button><button v-else-if="chat.previewState === 'error'" type="button" @click="chat.setPreviewState('ready')">返回对话</button>
         </section>
       </section>
-      <footer class="composer-wrap"><form class="composer" @submit.prevent="sendMessage"><textarea v-model="draft" aria-label="消息输入" placeholder="询问知识库，或输入一条客服处理需求…" :disabled="chat.previewState === 'disabled' || chat.previewState === 'loading'" @keydown.enter.exact.prevent="sendMessage"></textarea><p v-if="chat.previewState === 'error' && chat.errorMessage" class="composer-error" role="alert">{{ chat.errorMessage }}</p><div class="composer-bar"><span>回答仅基于受控知识库；需更新资料请联系管理员。</span><button v-if="chat.previewState === 'loading' && chat.runId" type="button" class="send" @click="requestCancelActiveRun">停止</button><button v-else type="submit" class="send" :disabled="chat.previewState === 'disabled' || chat.previewState === 'loading' || !draft.trim()">发送 <b>↑</b></button></div></form></footer>
+      <footer class="composer-wrap"><form class="composer" @submit.prevent="sendMessage">
+        <div v-if="suggestedSku" class="composer-bar">
+          <button type="button" :disabled="chat.previewState === 'loading'" @click="addConsultationModel">插入型号 {{ suggestedSku }}</button>
+          <button type="button" aria-label="取消插入型号" @click="suggestedSku = ''">取消</button>
+        </div>
+        <textarea v-model="draft" aria-label="消息输入" placeholder="询问知识库，或输入一条客服处理需求…" :disabled="chat.previewState === 'disabled' || chat.previewState === 'loading'" @keydown.enter.exact.prevent="sendMessage"></textarea><p v-if="chat.previewState === 'error' && chat.errorMessage" class="composer-error" role="alert">{{ chat.errorMessage }}</p><div class="composer-bar"><span>回答仅基于受控知识库；需更新资料请联系管理员。</span><button v-if="chat.previewState === 'loading' && chat.runId" type="button" class="send" @click="requestCancelActiveRun">停止</button><button v-else type="submit" class="send" :disabled="chat.previewState === 'disabled' || chat.previewState === 'loading' || !draft.trim()">发送 <b>↑</b></button></div></form></footer>
       </template>
       <template v-else>
         <header class="topbar"><button class="menu-button" type="button" aria-label="打开管理导航" @click="chat.toggleNav">☰</button><div class="agent-heading"><span>ADMIN / {{ adminSection === 'knowledge' ? 'KNOWLEDGE' : 'REVIEW' }}</span><b>{{ adminSection === 'knowledge' ? '知识库入库管理' : '人工审核队列' }}</b></div><div class="header-actions"><button class="avatar" type="button" :aria-label="`${authUser?.nickname}，打开个人资料`" @click="openProfile"><img :src="authUser?.avatar_url || defaultAvatarUrl" :alt="`${authUser?.nickname}的头像`" /><span>{{ userInitial }}</span></button></div></header>

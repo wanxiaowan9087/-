@@ -13,6 +13,29 @@ const streamEvent = (eventType: 'meta' | 'status' | 'tool_start' | 'tool_end' | 
 })
 
 describe('chat preview state', () => {
+  it('waits for the terminal event after cancellation acknowledgement', () => {
+    setActivePinia(createPinia())
+    const store = useChatStore()
+    store.beginRun('session-1')
+    store.markCancellationRequested()
+    expect(store.lastStatus).toBe('cancelling')
+    expect(store.terminal).toBe(false)
+    expect(store.runOutcome).toBeNull()
+    expect(store.previewState).toBe('loading')
+    store.receiveStreamEvent({ ...streamEvent('done'), payload: { outcome: 'cancelled' } })
+    expect(store.runOutcome).toBe('cancelled')
+    expect(store.terminal).toBe(true)
+  })
+
+  it('preserves completion when it wins the race with cancellation', () => {
+    setActivePinia(createPinia())
+    const store = useChatStore()
+    store.beginRun('session-1')
+    store.receiveStreamEvent({ ...streamEvent('done'), payload: { outcome: 'completed' } })
+    store.markCancellationRequested()
+    expect(store.runOutcome).toBe('completed')
+    expect(store.previewState).toBe('ready')
+  })
   beforeEach(() => setActivePinia(createPinia()))
   afterEach(() => {
     vi.useRealTimers()

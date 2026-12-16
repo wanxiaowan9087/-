@@ -189,9 +189,9 @@ export const useChatStore = defineStore('chat', {
       }
     },
     markCancellationRequested() {
-      this.runOutcome = 'cancelled'
-      this.previewState = 'ready'
-      this.terminal = true
+      // The HTTP response acknowledges intent, not the terminal outcome.
+      // Keep reading SSE: completion may have won the race with cancellation.
+      if (!this.terminal) this.lastStatus = 'cancelling'
     },
     clearDisplayTimer() {
       if (this.displayTimer !== null) {

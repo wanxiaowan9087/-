@@ -11,6 +11,9 @@ export default defineConfig({
   timeout: 30_000,
   use: {
     baseURL,
+    launchOptions: process.env.PLAYWRIGHT_CHROMIUM_EXECUTABLE
+      ? { executablePath: process.env.PLAYWRIGHT_CHROMIUM_EXECUTABLE }
+      : undefined,
   },
   webServer: {
     command: `npm run dev -- --host 127.0.0.1 --port ${webPort}`,

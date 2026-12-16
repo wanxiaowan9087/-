@@ -1,22 +1,12 @@
 <script setup lang="ts">
 import { computed } from 'vue'
 import type { ProductRecommendationView } from '../../stores/chat'
-import { productPresentations } from './product-recommendation-fallback'
-import { robotImages } from './robotImages'
+import { catalogRecommendationCards } from './product-recommendation-fallback'
 
 const props = defineProps<{ recommendations: ProductRecommendationView[] }>()
 const emit = defineEmits<{ select: [productId: string] }>()
 
-const products = computed(() => props.recommendations.flatMap(recommendation => {
-  const presentation = productPresentations[recommendation.productId]
-  const image = robotImages[recommendation.productId]?.src
-  const product = presentation && image ? { ...presentation, image } : null
-  return product && (recommendation.imageKey === null || recommendation.imageKey === product.imageKey)
-    // The product id is the authoritative key. Never trust a free-form image
-    // URL from a streamed payload, otherwise one bad recommendation can show
-    // another model's image. Bundled assets are immutable and one-to-one.
-    ? [{ ...product, ...recommendation, name: product.name, image: product.image }] : []
-}))
+const products = computed(() => catalogRecommendationCards(props.recommendations))
 </script>
 
 <template>
@@ -25,7 +15,12 @@ const products = computed(() => props.recommendations.flatMap(recommendation => 
     <div class="recommendations__grid">
       <button v-for="product in products" :key="product.productId" type="button" class="recommendation-card" :data-image-key="product.imageKey" @click="emit('select', product.productId)">
         <img :src="product.image" :alt="product.name" loading="lazy" decoding="async" />
-        <span><b>{{ product.name }}</b><small>{{ product.price ? `¥${product.price.toLocaleString()}` : product.subtitle }}</small><em>{{ product.highlights?.slice(0, 2).join(' · ') || product.subtitle }}</em><em v-if="product.reason">{{ product.reason }}</em></span>
+        <span>
+          <b>{{ product.name }}</b>
+          <small>项目目录参考 · {{ product.productId.toUpperCase() }}</small>
+          <em>{{ product.subtitle }}</em>
+          <em>{{ product.features.join(' · ') }}</em>
+        </span>
         <i>查看</i>
       </button>
     </div>

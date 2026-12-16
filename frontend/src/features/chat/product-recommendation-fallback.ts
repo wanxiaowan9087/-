@@ -1,3 +1,4 @@
+import { recommendationProducts } from './product-catalog'
 import type { ProductRecommendationView } from '../../stores/chat'
 
 export interface ProductPresentation {
@@ -7,13 +8,36 @@ export interface ProductPresentation {
   modelPattern: RegExp
 }
 
-export const productPresentations: Record<string, ProductPresentation> = {
-  's8-luna': { name: 'S8 皓月', subtitle: '静音深度清洁', imageKey: 'robot-s8-luna', modelPattern: /s8[\s_-]*luna(?![a-z0-9])/i },
-  's8-air': { name: 'S8 Air', subtitle: '小户型轻量方案', imageKey: 'robot-s8-air', modelPattern: /s8[\s_-]*air(?![a-z0-9])/i },
-  'x9-obsidian': { name: 'X9 曜石', subtitle: '全屋导航旗舰', imageKey: 'robot-x9-obsidian', modelPattern: /x9[\s_-]*obsidian(?![a-z0-9])/i },
-  'x9-edge': { name: 'X9 Edge', subtitle: '边角强化清洁', imageKey: 'robot-x9-edge', modelPattern: /x9[\s_-]*edge(?![a-z0-9])/i },
-  'm6-terra': { name: 'M6 霞陶', subtitle: '地面精细护理', imageKey: 'robot-m6-terra', modelPattern: /m6[\s_-]*terra(?![a-z0-9])/i },
-  'm6-mini': { name: 'M6 Mini', subtitle: '木地板温柔护理', imageKey: 'robot-m6-mini', modelPattern: /m6[\s_-]*mini(?![a-z0-9])/i },
+// Keep names and shopping copy consistent between the recommendation,
+// showroom, comparison table and product page. Only catalog IDs are accepted.
+export const productPresentations: Record<string, ProductPresentation> = Object.fromEntries(
+  recommendationProducts.map(({ id, name, subtitle }) => [id, {
+    name,
+    subtitle,
+    imageKey: 'robot-' + id,
+    modelPattern: new RegExp(id.replace('-', '[\\s_-]*') + '(?![a-z0-9])', 'i'),
+  }]),
+)
+
+// Historical payloads may predate a catalog correction. They can suggest
+// which ID to show, but must not supply product claims, prices or media.
+export function catalogRecommendationCards(recommendations: ProductRecommendationView[]) {
+  const seen = new Set<string>()
+  return recommendations.flatMap(({ productId, imageKey }) => {
+    const item = recommendationProducts.find(product => product.id === productId)
+    if (!item || seen.has(productId)) return []
+    const expected = productPresentations[productId].imageKey
+    if (imageKey !== null && imageKey !== expected) return []
+    seen.add(productId)
+    return [{
+      productId,
+      imageKey: expected,
+      image: item.image,
+      name: item.name,
+      subtitle: item.subtitle,
+      features: item.features.slice(0, 2),
+    }]
+  })
 }
 
 export function mergeProductRecommendations(
