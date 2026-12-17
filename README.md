@@ -1,68 +1,41 @@
-# ZENMOP Agent 平台
+# 智扫通 · ZENMOP
 
-面向 AI 应用开发实习展示的 Vue 3 + FastAPI Agent/RAG 工程。项目把旧版单体 Agent 拆分为可测试的前端、平台 API、RAG、Agent Runtime 和人工审核链路。
+智扫通是面向扫地机器人的产品展厅与智能客服系统。访客可浏览和比较不同机型；客服根据对话上下文识别机型，检索产品资料并给出带出处的答复。遇到证据不足或需要人工判断的情况，系统保留会话与运行记录，并按策略转入审核。
 
-## 已实现
+## 功能与版本状态
 
-- Vue 3 + TypeScript：统一 API 客户端、POST-SSE 解析、幂等键、重放序号、开发代理与状态管理。
-- FastAPI + 异步 SQLAlchemy：会话、消息、运行追踪、反馈、记忆、审核、SSE 恢复和 OpenAPI 契约。
-- Agent/RAG：LangChain ReAct 适配器、混合检索（向量 + BM25 + RRF + rerank）、引用校验、提示注入防护、人工审核兜底。
-- 记忆：短期会话历史和来源可追溯的长期偏好记忆；只保守提取明确偏好，避免猜测和隐私滥存。
-- 质量：RAG 评测、API/SSE 契约漂移测试、QA 资产、前端单测、Ruff、类型检查和生产构建。
+| 模块 | 当前状态 |
+| --- | --- |
+| 产品展厅 | GitHub 分支包含 3 个系列、9 款机型，支持独立详情页、交互式 3D 查看、静态图回退，以及聊天中的机型资料卡。资料卡用于定位展厅机型，不等同于购买推荐。 |
+| 客服与知识库 | GitHub 分支包含 LangGraph 路由、混合检索、引用校验、会话记忆、反馈及人工审核。 |
+| 运营管理 | GitHub 分支包含知识资料导入、审核与运行追踪；按模型查看 Token 用量的面板已在本机验证，相关代码尚未同步到本分支。 |
+| 商品详情与问答改进 | 暖色详情页、建议参考价、机型消歧和部分多轮追问改进已在本机验证，尚未同步到本分支。参考价仅是项目定价参考，不代表实际售价。 |
+| 客服目录同步 | 九款展厅清单与计数已在隔离环境通过回归。清单不默认报价格，也不会生成购买推荐卡；原有推荐范围不变。该改动尚未同步到本分支。 |
+| 报修工单 | 已完成独立验证：覆盖设备及故障确认、用户确认提交、工单编号和状态查看、客服处理与结单。已验证权限隔离、重复提交防护和处理记录。目前未接入主站、外部 CRM 或生产环境；工单与现有的人工审核是不同流程。 |
+
+## 客服如何回答
+
+1. **LangGraph 决定从哪里取证。** [路由图](backend/app/agent/route_graph.py)先读取会话上下文，判断能否基于上下文处理，或需进入知识检索；检索后按证据充分性决定是否继续生成或整理答复。
+2. **RAG 找资料，Agent Runtime 把关。** 检索融合向量与 BM25，用 RRF 合并排序，配置后可进一步重排。[Agent Runtime](backend/app/agent/runtime.py)负责答复生成、引用绑定、人工审核判断和运行追踪；不把未检索到的规格当成事实。
+3. **FastAPI 推送答复，Vue 呈现进度。** 前端通过 POST-SSE 逐步接收答复、引用和产品卡；API 支持会话、消息、反馈、审核，以及断线重放和幂等提交。
+
+## 技术栈
+
+- **前端**：Vue 3、TypeScript、Pinia、Three.js、Vite。
+- **后端**：FastAPI、异步 SQLAlchemy、PostgreSQL / pgvector、Redis、Alembic。
+- **AI**：LangGraph、LangChain、DashScope 模型与向量服务，模型和重排按环境配置。
+- **回归**：pytest、Vitest、Playwright；覆盖 API/SSE 契约、检索与引用、展厅路由和端到端交互。
 
 ## 本地启动
 
-所有依赖缓存建议放在 D 盘，例如 `D:\codex_store`。
+以下步骤针对当前 `codex/agent-robot-standalone` 分支，不包含上表中未同步的模块。准备 Docker Compose、Node.js 和 npm。启动前在本地配置 `DASHSCOPE_API_KEY`、`APP_ADMIN_USERNAME`、`APP_ADMIN_PASSWORD`、`APP_ADMIN_PHONE`；不要把真实凭据提交到 GitHub。重排可用单独的 `DASHSCOPE_RERANK_API_KEY`。
 
-1. 复制 [`.env.example`](.env.example) 为 `.env`，开发演示保持 `APP_AGENT_RUNTIME_ENABLED=false`。
-2. 启动基础服务和后端：
+1. 启动后端及基础服务：`docker compose -p agent_robot up -d --build`。
+2. 新开终端，进入 `frontend`，执行 `npm ci`、`npm run dev`。
+3. 打开前端 `http://localhost:5174`。后端 API 默认为 `http://localhost:8001/api/v1`，就绪检查为 `/api/v1/health/ready`。Windows 也可使用根目录的 [启动脚本](start-agent-robot.cmd)。
 
-   ```powershell
-   docker compose up --build
-   ```
+## 文档与验证
 
-3. 另开终端启动前端：
-
-   ```powershell
-   Set-Location frontend
-   Copy-Item .env.example .env.local
-   npm ci
-   npm run dev
-   ```
-
-4. 浏览器访问 `http://localhost:5173`。开发鉴权令牌格式为 `subject:role`；前端 `.env.local` 的 `local-user:user` 仅适用于本地 demo。
-
-## 启用真实模型
-
-安装 AI 额外依赖并配置 DashScope 凭据后，将 `APP_AGENT_RUNTIME_ENABLED=true`：
-
-```powershell
-$env:PIP_CACHE_DIR='D:\codex_store\pip-cache'
-pip install --require-hashes -r requirements.lock
-$env:DASHSCOPE_API_KEY='your-key'
-# Optional: the separate按量付费 key whose description is agent-robot-rerank.
-$env:DASHSCOPE_RERANK_API_KEY='your-agent-robot-rerank-key'
-```
-
-真实运行时使用 `qwen3-max` 与 `text-embedding-v4`，生产环境通过 PostgreSQL + pgvector 持久化向量数据，并以 HNSW 索引支持余弦相似度检索；服务启动时从 pgvector 分片重建内存 BM25 索引，因此重启后仍保持向量 + 词法的混合检索。开发环境可使用配置的本地 JSON 向量适配器，不能将其描述为生产数据源。
-`DASHSCOPE_API_KEY` 仍只负责主模型和 Embedding；如果配置了 `DASHSCOPE_RERANK_API_KEY`，它只负责 `qwen3.7-text-rerank`。不配置时会兼容性回退到主 Key。
-
-知识导入不新增面向普通用户的 HTTP 接口，而是使用显式的运维命令和版本化 JSONL 清单（示例见 [`docs/knowledge-manifest.example.jsonl`](docs/knowledge-manifest.example.jsonl)）：
-
-```powershell
-python -m backend.scripts.ingest_knowledge --manifest docs/knowledge-manifest.example.jsonl --dry-run
-python -m backend.scripts.ingest_knowledge --manifest my-knowledge.jsonl
-```
-
-第二条命令需要 AI extra 与 `DASHSCOPE_API_KEY`，会对同一 `document_id` 的旧版本进行幂等替换；没有配置密钥时不会尝试伪造向量数据。
-
-## 验证
-
-```powershell
-python -m pytest backend/tests tests/qa
-python -m evals.run_rag_eval --assert-gates
-Set-Location frontend
-npm run lint; npm run typecheck; npm run test -- --run; npm run build
-```
-
-RAG 基线仍处于 `proposed_for_qa_review`，但已绑定到对应实现提交并记录 claim-to-source 引用评测结果。
+- [独立运行说明](README.agent_robot.md) · [API 契约](docs/contracts/openapi-v1.yaml) · [知识库管理](docs/knowledge/文档解析与知识库管理.md)
+- [RAG 评测报告](docs/quality/ZENMOP-RAG-v3评测报告.md) · [验收标准](docs/quality/acceptance-gates.md)
+- 后端：`python -m pytest backend/tests tests/qa`。前端：在 `frontend` 运行 `npm run test`、`npm run typecheck` 和 `npm run build`。
