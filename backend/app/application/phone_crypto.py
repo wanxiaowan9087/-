@@ -7,6 +7,8 @@ import re
 import secrets
 from dataclasses import dataclass
 
+_CRYPTO_IMPORT_ERROR: ImportError | None
+
 try:
     from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 except ImportError as exc:  # pragma: no cover - exercised by deployment checks

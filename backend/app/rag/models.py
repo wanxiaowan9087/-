@@ -124,6 +124,9 @@ class RetrievalResult:
     strategy: str = "vector+bm25+rrf+rerank"
     degraded_dependencies: tuple[str, ...] = ()
     conflicting_sources: bool = False
+    intent_topics: tuple[str, ...] = ()
+    # Internal retry outcome only. An abstention never competes with primary evidence.
+    retry_abstained: bool = False
 
     @property
     def has_evidence(self) -> bool:

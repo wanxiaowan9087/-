@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from collections.abc import Awaitable, Callable
 from uuid import NAMESPACE_URL, uuid5
 
 import httpx
@@ -7,7 +8,9 @@ from sqlalchemy.ext.asyncio import AsyncEngine
 
 from backend.app.adapters.llm.deterministic_executor import DeterministicRunExecutor
 from backend.app.adapters.llm.langchain_react import LangChainReActEngine
+from backend.app.adapters.llm.memory_selector import GroundedMemorySelector
 from backend.app.adapters.llm.platform_executor import RuntimeRunExecutor
+from backend.app.adapters.llm.intent_retry import IntentRetry
 from backend.app.adapters.llm.query_rewriter import LangChainQueryRewriter
 from backend.app.adapters.mcp.robot_catalog import recommend_robots
 from backend.app.adapters.memory.platform_runtime import PlatformMemoryRuntime
@@ -28,7 +31,7 @@ from backend.app.rag.chunking import DocumentChunker
 from backend.app.rag.ingestion import KnowledgeIndexer
 from backend.app.rag.lexical import BM25KeywordIndex
 from backend.app.rag.local_corpus import LocalTextCorpusRetriever
-from backend.app.rag.models import DocumentRecord, DocumentType
+from backend.app.rag.models import Chunk, DocumentRecord, DocumentType
 from backend.app.rag.ports import RerankerPort, RetrieverPort
 from backend.app.rag.query_rewrite import DeterministicQueryRewriter
 from backend.app.rag.retrieval import (
@@ -101,7 +104,13 @@ def build_run_executor(
         local_corpus = LocalTextCorpusRetriever(
             settings.agent_local_corpus_dir, include_uploaded_files=False
         )
-        model = ChatTongyi(model=settings.agent_model_name, streaming=True)
+        # Bound the underlying SDK request as well as the asyncio run deadline.
+        model = ChatTongyi(
+            model=settings.agent_model_name,
+            streaming=True,
+            max_retries=1,
+            model_kwargs={"timeout": 20},
+        )
         keyword_index = BM25KeywordIndex()
         local_reranker = LexicalReranker()
         rerank_http_client: httpx.AsyncClient | None = None
@@ -149,20 +158,38 @@ def build_run_executor(
         )
         retriever: RetrieverPort = deterministic_retriever
         if settings.agent_query_rewrite_enabled:
-            llm_rewrite_retriever = MergedRetriever(
-                MultiQueryRetriever(
-                    hybrid,
-                    LangChainQueryRewriter(
-                        model,
-                        timeout_seconds=settings.agent_query_rewrite_timeout_seconds,
+            llm_rewrite_retriever: RetrieverPort
+            if settings.agent_joint_intent_enabled:
+                budget = settings.agent_query_rewrite_timeout_seconds
+                intent_model = ChatTongyi(
+                    model=settings.agent_model_name,
+                    streaming=False,
+                    max_retries=1,
+                    model_kwargs={"timeout": budget, "max_tokens": 128},
+                )
+                # Only search the new query. Keep reranking local on this retry.
+                llm_rewrite_retriever = IntentRetry(
+                    intent_model,
+                    MergedRetriever(
+                        hybrid, local_corpus, result_limit=settings.agent_rerank_result_limit
                     ),
-                    candidate_limit=settings.agent_rerank_candidate_limit,
+                    budget=budget,
+                )
+            else:
+                llm_rewrite_retriever = MergedRetriever(
+                    MultiQueryRetriever(
+                        hybrid,
+                        LangChainQueryRewriter(
+                            model,
+                            timeout_seconds=settings.agent_query_rewrite_timeout_seconds,
+                        ),
+                        candidate_limit=settings.agent_rerank_candidate_limit,
+                        result_limit=settings.agent_rerank_result_limit,
+                        final_reranker=final_reranker,
+                    ),
+                    local_corpus,
                     result_limit=settings.agent_rerank_result_limit,
-                    final_reranker=final_reranker,
-                ),
-                local_corpus,
-                result_limit=settings.agent_rerank_result_limit,
-            )
+                )
             retriever = LowConfidenceRetryRetriever(
                 deterministic_retriever,
                 llm_rewrite_retriever,
@@ -196,6 +223,7 @@ def build_run_executor(
             memory=memory,
             usage_summary=UsageSummaryProvider(repository) if repository is not None else None,
             evidence_polisher=evidence_polisher,
+            memory_fallback=GroundedMemorySelector(model),
         ),
         report_workflow=ReportWorkflow(
             settings.agent_external_records_path,
@@ -211,7 +239,7 @@ def build_run_executor(
     executor.vector_probe = vector_store
 
     async def initialize_knowledge_index() -> None:
-        chunks_by_document: dict[tuple[str, str], list] = {}
+        chunks_by_document: dict[tuple[str, str], list[Chunk]] = {}
         for chunk in await vector_store.load_all_chunks():
             chunks_by_document.setdefault((chunk.document_id, chunk.document_version), []).append(
                 chunk
@@ -237,7 +265,9 @@ def build_run_executor(
     return executor
 
 
-def repository_adapter_resolver(repository: PlatformRepository):
+def repository_adapter_resolver(
+    repository: PlatformRepository,
+) -> Callable[[str], Awaitable[str | None]]:
     async def resolve(subject_id: str) -> str | None:
         async with repository.transaction() as tx:
             return await tx.resolve_external_user_id(subject_id)

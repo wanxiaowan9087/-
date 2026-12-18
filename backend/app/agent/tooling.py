@@ -18,7 +18,7 @@ from typing import (
 )
 from uuid import uuid4
 
-from .contracts import ErrorCode, ToolExecution, ToolOutcome, ToolResult
+from .contracts import ErrorCode, ToolExecution, ToolOutcome, ToolResult, utc_now
 from .redaction import redact_text, redact_value
 
 logger = logging.getLogger(__name__)
@@ -212,8 +212,11 @@ class ToolExecutor:
                     arguments_preview=arguments_preview,
                     error_code=None,
                     internal_content=result.internal_content,
+                    finished_at=utc_now(),
                 )
             except asyncio.CancelledError:
+                if not token.cancelled:
+                    raise
                 return self._failure(
                     call_id,
                     name,
@@ -236,7 +239,6 @@ class ToolExecutor:
                         arguments_preview,
                         ErrorCode.TOOL_TIMEOUT,
                     )
-                await self._retry_delay(definition.retry_policy, attempt, token)
             except ToolAdapterError as error:
                 if (
                     not error.retryable
@@ -252,11 +254,11 @@ class ToolExecutor:
                         arguments_preview,
                         error.code,
                     )
-                await self._retry_delay(definition.retry_policy, attempt, token)
-            except Exception:
-                logger.exception(
-                    "tool adapter failed",
-                    extra={"tool_name": name, "error_code": "TOOL_FAILED"},
+            except Exception as exc:
+                logger.warning(
+                    "tool handler raised",
+                    extra={"tool_name": name, "tool_call_id": call_id,
+                           "error_type": type(exc).__name__, "attempts": attempt},
                 )
                 return self._failure(
                     call_id,
@@ -269,6 +271,11 @@ class ToolExecutor:
                     ErrorCode.TOOL_FAILED,
                 )
 
+            logger.info(
+                "tool retry scheduled",
+                extra={"tool_name": name, "tool_call_id": call_id, "attempts": attempt},
+            )
+            await self._retry_delay(definition.retry_policy, attempt, token)
         raise AssertionError("bounded tool loop exhausted unexpectedly")
 
     async def _invoke_once(
@@ -304,7 +311,9 @@ class ToolExecutor:
                 raise TimeoutError
             return handler_task.result()
         finally:
+            handler_task.cancel()
             cancellation_task.cancel()
+            await asyncio.gather(handler_task, cancellation_task, return_exceptions=True)
 
     async def _retry_delay(
         self,
@@ -321,11 +330,14 @@ class ToolExecutor:
                 {delay_task, cancellation_task},
                 return_when=asyncio.FIRST_COMPLETED,
             )
-            if cancellation_task in done:
-                delay_task.cancel()
-                raise asyncio.CancelledError
+            # Cooperative cancellation returns to the loop's pre-attempt check.
+            # Cancellation of the owning asyncio task still propagates.
+            if delay_task in done:
+                delay_task.result()
         finally:
+            delay_task.cancel()
             cancellation_task.cancel()
+            await asyncio.gather(delay_task, cancellation_task, return_exceptions=True)
 
     def _failure(
         self,
@@ -338,17 +350,27 @@ class ToolExecutor:
         arguments_preview: Mapping[str, Any] | None,
         code: ErrorCode,
     ) -> ToolExecution:
+        duration = _duration_ms(started, self._timer)
+        logger.log(
+            logging.INFO if outcome is ToolOutcome.CANCELLED else logging.WARNING,
+            "tool execution ended without result",
+            extra={
+                "tool_name": name, "tool_call_id": call_id, "attempts": attempts,
+                "duration_ms": duration, "outcome": outcome.value, "error_code": code.value,
+            },
+        )
         return ToolExecution(
             tool_call_id=call_id,
             tool_name=name,
             critical=critical,
             outcome=outcome,
             attempts=attempts,
-            duration_ms=_duration_ms(started, self._timer),
+            duration_ms=duration,
             result_preview=None,
             arguments_preview=arguments_preview,
             error_code=code,
             internal_content=None,
+            finished_at=utc_now(),
         )
 
 

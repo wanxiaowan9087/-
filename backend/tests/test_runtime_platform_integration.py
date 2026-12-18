@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from uuid import UUID, uuid4
 
@@ -14,6 +15,7 @@ from backend.app.adapters.memory.repository import MemoryPlatformRepository
 from backend.app.agent.contracts import (
     AgentRequest,
     AgentRunResult,
+    ErrorCode,
     ReviewReason,
     RunStatus,
     StepStatus,
@@ -263,7 +265,7 @@ async def test_runtime_executor_emits_authoritative_answer_after_generation_fini
 
 
 @pytest.mark.asyncio
-async def test_runtime_executor_waits_once_before_revealing_streamed_answer(
+async def test_runtime_executor_reveals_checked_answer_without_artificial_wait(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     _, execution = await _prepared_run()
@@ -296,7 +298,7 @@ async def test_runtime_executor_waits_once_before_revealing_streamed_answer(
     remaining = [event async for event in stream]
     assert any(event_type == "delta" for event_type, _ in remaining)
     assert remaining[-1][0] == "done"
-    assert sleep_calls == [1.0]
+    assert sleep_calls == []
 
 
 @pytest.mark.asyncio
@@ -621,3 +623,90 @@ async def test_recent_conversation_is_recalled_from_persisted_session_messages()
     assert "控水稳定" in result.public_content
     assert "刚才我们说了什么" not in result.public_content
     assert result.retrieval_strategy == "memory-context"
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("question", "stage", "message"), [
+    ("2025-13 月报", "get_report_month", "月份格式"),
+    ("2025-01 月报", "fetch_external_data", "没有使用记录"),
+])
+async def test_report_failure_persists_stage_and_releases_token(question, stage, message):
+    repository, prepared = await _prepared_run()
+    execution = replace(prepared, input_content=question)
+    executor = RuntimeRunExecutor(
+        AgentRuntime(react_engine=FakeReActEngine(), retriever=EmptyRetriever()),
+        report_workflow=ReportWorkflow("data/external/records.csv"),
+    )
+    await RunCoordinator(repository, executor)._execute(execution)
+    run = repository.runs[execution.run_id]
+    payload = repository.events[execution.run_id][-1].event["payload"]
+    assert run.status == "failed" and run.steps[-1]["status"] == "failed"
+    assert stage in run.steps[-1]["summary"] and message in payload["message"]
+    assert not payload["retryable"]
+    assert execution.run_id not in executor._tokens and not executor._outcomes
+
+
+@pytest.mark.asyncio
+async def test_catalog_outage_falls_back_once_without_wrong_product_cards(monkeypatch):
+    _, prepared = await _prepared_run()
+    execution = replace(prepared, input_content="帮我推荐一款扫地机器人")
+    calls = []
+
+    async def broken(query, *, limit):
+        calls.append(query)
+        raise OSError("private")
+
+    monkeypatch.setattr("backend.app.adapters.llm.platform_executor.recommend_robots", broken)
+    monkeypatch.setattr("backend.app.adapters.llm.platform_executor._ANSWER_REVEAL_DELAY_SECONDS", 0)
+    result = AgentRunResult(str(execution.run_id), RunStatus.COMPLETED, "X9-EDGE 适合养宠家庭。",
+                            None, (), _trace(), 0.9, 0.65)
+    executor = RuntimeRunExecutor(FixedRuntime(result))
+    events = [event async for event in executor.stream(execution)]
+    outcome = await executor.get_outcome(execution.run_id)
+    assert calls == [execution.input_content]
+    assert events[-1][0] == "done" and not any(t == "product_recommendation" for t, _ in events)
+    assert outcome.degraded_dependencies == ("robot_catalog_recommend",)
+    assert outcome.trace[0].status is StepStatus.FAILED
+    assert [step.sequence for step in outcome.trace] == [1,2]
+
+
+@pytest.mark.asyncio
+async def test_model_timeout_preserves_diagnostics_without_public_draft():
+    repository, execution = await _prepared_run()
+    failed = replace(_trace()[0], step_type=StepType.GENERATION, status=StepStatus.TIMEOUT,
+                     error_code=ErrorCode.MODEL_TIMEOUT)
+    result = AgentRunResult(str(execution.run_id), RunStatus.FAILED, "", "private",
+                            (), (failed,), 0, 0.65, error_code=ErrorCode.MODEL_TIMEOUT)
+    executor = RuntimeRunExecutor(FixedRuntime(result))
+    await RunCoordinator(repository, executor)._execute(execution)
+    run = repository.runs[execution.run_id]
+    payload = repository.events[execution.run_id][-1].event["payload"]
+    assert run.steps[0]["error_code"] == "MODEL_TIMEOUT"
+    assert payload["retryable"] and "超时" in payload["message"]
+    assert "private" not in str(payload) and not executor._outcomes
+
+
+@pytest.mark.asyncio
+async def test_cancel_during_identity_lookup_terminates_without_model_call():
+    _, prepared = await _prepared_run()
+    entered = asyncio.Event()
+
+    async def resolve(_):
+        entered.set()
+        await asyncio.Event().wait()
+
+    engine = FakeReActEngine()
+    executor = RuntimeRunExecutor(
+        AgentRuntime(react_engine=engine, retriever=EmptyRetriever()),
+        report_workflow=ReportWorkflow("data/external/records.csv", resolve),
+    )
+    execution = replace(prepared, input_content="请生成本月月报")
+
+    async def consume():
+        return [event async for event in executor.stream(execution)]
+
+    task = asyncio.create_task(consume())
+    await asyncio.wait_for(entered.wait(), 1)
+    await executor.request_cancel(execution.run_id)
+    events = await asyncio.wait_for(task, 1)
+    assert events[-1][0] == "done" and events[-1][1]["outcome"] == "cancelled"
+    assert not engine.requests and not executor._tokens and not executor._outcomes

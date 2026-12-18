@@ -5,6 +5,7 @@ from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from datetime import UTC, datetime
 from time import perf_counter
+from typing import cast
 
 from fastapi import FastAPI, Request, Response
 from fastapi.exceptions import RequestValidationError
@@ -15,6 +16,7 @@ from starlette.middleware.base import RequestResponseEndpoint
 
 from backend.app.adapters.auth.memory import MemoryIdentityStore
 from backend.app.adapters.auth.sql import SqlIdentityStore
+from backend.app.adapters.observability.langfuse import LangfuseRunTelemetry
 from backend.app.adapters.redis.client import OptionalRedisAdapter
 from backend.app.adapters.sql.database import create_engine, create_session_factory
 from backend.app.adapters.sql.repository import SqlPlatformRepository
@@ -22,7 +24,7 @@ from backend.app.adapters.uploads.avatar_store import AvatarStore
 from backend.app.api.v1.routes import router
 from backend.app.application.identity import IdentityService
 from backend.app.application.phone_crypto import PhoneProtector
-from backend.app.application.ports import RunExecutorPort
+from backend.app.application.ports import RedisCommands, RunExecutorPort
 from backend.app.application.security_rate_limit import (
     InMemorySecurityRateLimiter,
     RedisSecurityRateLimiter,
@@ -94,6 +96,16 @@ def create_app(
         redis_probe=redis_adapter,
         vector_probe=getattr(executor_adapter, "vector_probe", None),
         knowledge_indexer=knowledge_indexer,
+        telemetry=(
+            LangfuseRunTelemetry(
+                base_url=settings.langfuse_base_url,
+                public_key=settings.langfuse_public_key.get_secret_value(),
+                secret_key=settings.langfuse_secret_key.get_secret_value(),
+                model=settings.agent_model_name,
+            )
+            if settings.langfuse_enabled and settings.langfuse_public_key
+            and settings.langfuse_secret_key else None
+        ),
     )
     if not settings.phone_encryption_key or not settings.phone_lookup_hmac_key:
         if settings.environment == "production":
@@ -119,7 +131,8 @@ def create_app(
         settings.sms_verify_attempt_window_seconds,
         settings.sms_verify_lock_seconds,
     )
-    redis_client = redis_adapter.client()
+    # redis-py shares sync/async signatures. This adapter only creates asyncio clients.
+    redis_client = cast(RedisCommands | None, redis_adapter.client())
     if settings.environment == "production" and redis_client is None:
         raise ValueError("production security rate limiting requires Redis")
     if (

@@ -196,7 +196,9 @@ async def serve() -> None:
     # queries and causing Pydantic to reject them as invalid Unicode.
     for stream in (sys.stdin, sys.stdout):
         try:
-            stream.reconfigure(encoding="utf-8")
+            reconfigure = getattr(stream, "reconfigure", None)
+            if reconfigure is not None:
+                reconfigure(encoding="utf-8")
         except (AttributeError, ValueError):
             pass
     for line in sys.stdin:

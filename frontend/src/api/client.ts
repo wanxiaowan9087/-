@@ -1,4 +1,4 @@
-import type { ApiErrorBody, AuthSession, AuthUser, ChatRequest, DeleteKnowledgeFileResult, Envelope, KnowledgeFile, LegalDocument, Memory, Message, Page, ReviewDecision, ReviewDecisionResult, ReviewTask, Session, SmsPurpose, StreamEvent, UpdateKnowledgeFileRequest, UsageEvent, UsageSummary } from './contracts'
+import type { ApiErrorBody, AuthSession, AuthUser, ChatRequest, DeleteKnowledgeFileResult, Envelope, KnowledgeFile, LegalDocument, ModelUsageDashboard, Memory, Message, Page, ReviewDecision, ReviewDecisionResult, ReviewTask, Session, SmsPurpose, StreamEvent, UpdateKnowledgeFileRequest, UsageEvent, UsageSummary } from './contracts'
 import { parseSseStream } from './sse'
 
 export class ApiClientError extends Error {
@@ -73,6 +73,13 @@ export function createAgentApi(options: AgentApiOptions) {
   }
 
   return {
+    async getModelUsage(days: number, signal: AbortSignal): Promise<ModelUsageDashboard> {
+      const response = await fetcher(`${options.baseUrl}/admin/model-usage?days=${days}`, {
+        headers: headers(), signal, cache: 'no-store',
+      })
+      return readJson<ModelUsageDashboard>(response, true)
+    },
+
     async sendSmsCode(input: { phone: string; purpose: SmsPurpose }): Promise<{ accepted: boolean; retry_after_seconds: number }> {
       const response = await fetcher(`${options.baseUrl}/auth/sms-codes`, {
         method: 'POST',

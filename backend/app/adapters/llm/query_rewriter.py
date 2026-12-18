@@ -4,6 +4,7 @@ import asyncio
 import json
 from typing import Any
 
+from backend.app.core.model_usage import metered_invoke
 from backend.app.rag.query_rewrite import DeterministicQueryRewriter, QueryPlan, normalize_queries
 
 
@@ -28,7 +29,7 @@ class LangChainQueryRewriter:
         )
         try:
             response = await asyncio.wait_for(
-                self._model.ainvoke(prompt),
+                metered_invoke(self._model, prompt, "rewrite"),
                 timeout=self._timeout_seconds,
             )
             text = getattr(response, "content", response)

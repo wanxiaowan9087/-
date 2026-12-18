@@ -8,6 +8,7 @@ from .contracts import (
     ConversationMessage,
     LongTermFact,
     ModelDraft,
+    ToolExecution,
 )
 from .tooling import CancellationToken
 
@@ -15,11 +16,11 @@ TokenSink = Callable[[str], Awaitable[None]]
 
 
 class ModelTimeout(TimeoutError):
-    pass
+    tool_executions: tuple[ToolExecution, ...] = ()
 
 
 class ModelUnavailable(RuntimeError):
-    pass
+    tool_executions: tuple[ToolExecution, ...] = ()
 
 
 class ReActEnginePort(Protocol):

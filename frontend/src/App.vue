@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import ModelUsageDashboard from './features/admin/ModelUsageDashboard.vue'
 /* global document, window, IntersectionObserver, HTMLElement, File, HTMLInputElement, URL, DragEvent */
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import defaultAvatarUrl from './assets/default-avatar.svg'
@@ -11,7 +12,7 @@ import { isRecommendationProduct } from './features/chat/product-catalog'
 import ProductRecommendations from './features/chat/ProductRecommendations.vue'
 import ChatModelReference from './features/chat/ChatModelReference.vue'
 import AssistantAnswer from './features/chat/AssistantAnswer.vue'
-import { mergeProductRecommendations } from './features/chat/product-recommendation-fallback'
+import { directAnswerProduct, mergeProductRecommendations } from './features/chat/product-recommendation-fallback'
 import {
   commitSessionMessages,
   hasPersistedCompletedReply,
@@ -86,7 +87,7 @@ const knowledgeMutatingId = ref<string | null>(null)
 const knowledgeSearch = ref('')
 const knowledgeDetail = ref<KnowledgeFile | null>(null)
 const knowledgeDetailLoading = ref(false)
-const adminSection = ref<'knowledge' | 'reviews'>('knowledge')
+const adminSection = ref<'knowledge' | 'reviews' | 'model-usage'>('knowledge')
 const reviewTasks = ref<ReviewTask[]>([])
 const reviewLoading = ref(false)
 const reviewMutatingId = ref<string | null>(null)
@@ -685,7 +686,7 @@ function openAdminDesk() {
   globalThis.scrollTo({ top: 0, behavior: 'smooth' })
 }
 
-function openAdminSection(section: 'knowledge' | 'reviews') {
+function openAdminSection(section: 'knowledge' | 'reviews' | 'model-usage') {
   adminSection.value = section
   chat.closeNav()
   if (section === 'knowledge') void refreshKnowledgeFiles()
@@ -784,6 +785,16 @@ function recordProductUsageEvent(eventType: 'product_detail_viewed' | 'product_3
     // Usage analytics are best-effort and must never block product browsing.
   })
 }
+
+function historicalAnswerProduct(message: Message, index: number) {
+  if (message.role !== 'assistant' || message.status !== 'completed') return
+  const question = message.reply_to_message_id
+    ? historicalMessages.value.find(parent => parent.id === message.reply_to_message_id && parent.role === 'user')
+    : visibleHistoricalMessages.value[index - 1]
+  return question?.role === 'user' ? directAnswerProduct(question.content, message.content) : undefined
+}
+
+const activeAnswerProduct = computed(() => directAnswerProduct(submittedQuestion.value, chat.assistantText))
 
 function messageRecommendations(message: Message) {
   return mergeProductRecommendations(
@@ -1174,6 +1185,7 @@ async function confirmCancelActiveRun() {
         <div class="sidebar-label">管理功能</div>
         <nav class="session-list admin-nav">
           <button class="session" :class="{ active: adminSection === 'knowledge' }" type="button" @click="openAdminSection('knowledge')"><b>知识文件</b><span>上传并纳入检索</span></button>
+          <button class="session" :class="{ active: adminSection === 'model-usage' }" type="button" @click="openAdminSection('model-usage')"><b>模型用量</b><span>Token 统计</span></button>
           <button class="session" :class="{ active: adminSection === 'reviews' }" type="button" @click="openAdminSection('reviews')"><b>人工审核</b><span>{{ reviewTasks.length }} 项待处理</span></button>
         </nav>
         <div class="sidebar-foot"><span class="presence"></span><div><b>{{ authUser?.nickname }}</b><small>管理员</small></div><button type="button" @click="signOut">退出</button></div>
@@ -1207,7 +1219,7 @@ async function confirmCancelActiveRun() {
       <section id="agent-desk" class="stage" aria-label="聊天工作区">
         <div class="thread-head" data-reveal><div><p class="eyebrow">CASE · {{ mockPreview.caseId }}</p><h1>{{ mockPreview.title }}</h1><p>{{ mockPreview.summary }}</p></div><button class="trace-link" type="button"><span>◉</span>运行追踪 <b>{{ chat.runId || '尚未运行' }}</b><i>↗</i></button></div>
         <div class="thread-rule"></div>
-        <article v-for="message in visibleHistoricalMessages" :key="message.id" class="message" :class="message.role === 'user' ? 'customer' : 'agent'" data-reveal>
+        <article v-for="(message, index) in visibleHistoricalMessages" :key="message.id" class="message" :class="message.role === 'user' ? 'customer' : 'agent'" data-reveal>
           <div class="message-meta">
             <span v-if="message.role === 'user'" class="message-avatar user"><img :src="authUser?.avatar_url || defaultAvatarUrl" :alt="`${authUser?.nickname || '用户'}的头像`" /><i>{{ userInitial }}</i></span>
             <span v-else class="message-avatar bot">智</span>
@@ -1222,7 +1234,8 @@ async function confirmCancelActiveRun() {
             <div class="sources-head"><span>依据资料</span><small>{{ messageCitations(message).length }} 条可定位引用</small></div>
             <div class="source-grid"><button v-for="citation in messageCitations(message)" :key="`${message.id}:${citation.document_id}`" class="source-card" type="button"><span class="source-index">#</span><div><b>{{ citation.title }}</b><p>{{ citation.page ? `第 ${citation.page} 页` : '知识库资料' }}</p></div><i>↗</i></button></div>
           </section>
-          <ProductRecommendations v-if="message.role === 'assistant'" :recommendations="messageRecommendations(message)" @select="openRecommendedProduct" />
+          <ChatModelReference v-if="historicalAnswerProduct(message, index)" :product="historicalAnswerProduct(message, index)" @select="openRecommendedProduct" />
+          <ProductRecommendations v-else-if="message.role === 'assistant'" :recommendations="messageRecommendations(message)" @select="openRecommendedProduct" />
         </article>
 
         <article v-if="submittedQuestion" class="message customer" data-reveal><div class="message-meta"><span class="message-avatar user"><img :src="authUser?.avatar_url || defaultAvatarUrl" :alt="`${authUser?.nickname || '用户'}的头像`" /><i>{{ userInitial }}</i></span><b>{{ authUser?.nickname || '用户' }}</b><time>刚刚</time></div><p>{{ submittedQuestion }}</p><ChatModelReference :question="submittedQuestion" @select="openRecommendedProduct" /></article>
@@ -1236,7 +1249,8 @@ async function confirmCancelActiveRun() {
           <AssistantAnswer v-else-if="chat.displayAssistantText || chat.assistantText || chat.runOutcome === 'completed'" :content="chat.displayAssistantText || chat.assistantText || '回答已生成。'" aria-live="polite" />
           <section v-else class="tool-card"><div class="tool-top"><span class="tool-icon">↻</span><div><b>{{ chat.runOutcome === 'cancelled' ? '本次运行已取消' : '小智正在思考' }}</b><small>{{ chat.runOutcome === 'cancelled' ? '已通知服务端停止执行，候选内容不会发布。' : '正在整理相关资料并核对信息' }}</small></div><span class="tool-ok">{{ chat.runOutcome === 'cancelled' ? '已取消' : '处理中' }}</span></div></section>
           <section v-if="chat.citations.length" class="sources"><div class="sources-head"><span>依据资料</span><small>{{ chat.citations.length }} 条可定位引用</small></div><div class="source-grid"><button v-for="(citation, index) in chat.citations" :key="`${citation.documentVersion}:${citation.chunkId}`" class="source-card" type="button"><span class="source-index">{{ String(index + 1).padStart(2, '0') }}</span><div><b>{{ citation.title }}</b><p>{{ citation.locator }}</p></div><i>↗</i></button></div></section>
-          <ProductRecommendations :recommendations="activeProductRecommendations" @select="openRecommendedProduct" />
+          <ChatModelReference v-if="activeAnswerProduct" :product="activeAnswerProduct" @select="openRecommendedProduct" />
+          <ProductRecommendations v-else :recommendations="activeProductRecommendations" @select="openRecommendedProduct" />
         </article>
         <div v-if="chat.previewState === 'loading' && !chat.assistantText" class="streaming-indicator" role="status" aria-live="polite"><span class="runner" aria-hidden="true">🏃</span><span>小智正在整理资料并生成回答</span></div>
 
@@ -1255,14 +1269,15 @@ async function confirmCancelActiveRun() {
         <textarea v-model="draft" aria-label="消息输入" placeholder="询问知识库，或输入一条客服处理需求…" :disabled="chat.previewState === 'disabled' || chat.previewState === 'loading'" @keydown.enter.exact.prevent="sendMessage"></textarea><p v-if="chat.previewState === 'error' && chat.errorMessage" class="composer-error" role="alert">{{ chat.errorMessage }}</p><div class="composer-bar"><span>回答仅基于受控知识库；需更新资料请联系管理员。</span><button v-if="chat.previewState === 'loading' && chat.runId" type="button" class="send" @click="requestCancelActiveRun">停止</button><button v-else type="submit" class="send" :disabled="chat.previewState === 'disabled' || chat.previewState === 'loading' || !draft.trim()">发送 <b>↑</b></button></div></form></footer>
       </template>
       <template v-else>
-        <header class="topbar"><button class="menu-button" type="button" aria-label="打开管理导航" @click="chat.toggleNav">☰</button><div class="agent-heading"><span>ADMIN / {{ adminSection === 'knowledge' ? 'KNOWLEDGE' : 'REVIEW' }}</span><b>{{ adminSection === 'knowledge' ? '知识库入库管理' : '人工审核队列' }}</b></div><div class="header-actions"><button class="avatar" type="button" :aria-label="`${authUser?.nickname}，打开个人资料`" @click="openProfile"><img :src="authUser?.avatar_url || defaultAvatarUrl" :alt="`${authUser?.nickname}的头像`" /><span>{{ userInitial }}</span></button></div></header>
+        <header class="topbar"><button class="menu-button" type="button" aria-label="打开管理导航" @click="chat.toggleNav">☰</button><div class="agent-heading"><span>ADMIN / {{ adminSection === 'knowledge' ? 'KNOWLEDGE' : adminSection === 'model-usage' ? 'MODEL USAGE' : 'REVIEW' }}</span><b>{{ adminSection === 'knowledge' ? '知识库入库管理' : adminSection === 'model-usage' ? '模型用量' : '人工审核队列' }}</b></div><div class="header-actions"><button class="avatar" type="button" :aria-label="`${authUser?.nickname}，打开个人资料`" @click="openProfile"><img :src="authUser?.avatar_url || defaultAvatarUrl" :alt="`${authUser?.nickname}的头像`" /><span>{{ userInitial }}</span></button></div></header>
         <section v-if="adminSection === 'knowledge'" class="admin-stage">
           <p class="eyebrow">CONTROLLED KNOWLEDGE</p><h1>将经过审核的资料纳入客服检索。</h1><p>上传前会校验原始文件名和 SHA-256；完全重复的文档不会再次切片、Embedding，同名不同内容会被拦截并提示。</p>
           <div class="admin-upload-card"><div class="admin-upload-card__copy"><b>批量上传知识文件</b><small>支持 .txt、.md、.pdf、.xlsx，单个文件不超过 2 MB。PDF 按页解析，Excel 按工作表和行保留字段上下文。</small></div><input ref="knowledgeInput" class="knowledge-file-input" type="file" multiple accept=".txt,.md,.markdown,.pdf,.xlsx,text/plain,text/markdown,application/pdf,application/vnd.openxmlformats-officedocument.spreadsheetml.sheet" @change="uploadKnowledgeFiles(Array.from(($event.target as HTMLInputElement).files || []))" /><div class="admin-upload-card__actions"><button type="button" class="send" :disabled="knowledgeUploading" @click="knowledgeInput?.click()">{{ knowledgeUploading ? `入库中 ${knowledgeUploadProgress.current}/${knowledgeUploadProgress.total}` : '选择多个文件' }}</button><button type="button" class="send send--secondary" :disabled="knowledgeReindexing" @click="reindexKnowledgeFiles">{{ knowledgeReindexing ? '重建中…' : '重建索引' }}</button></div></div>
           <div class="admin-file-list"><div class="admin-file-list__head"><div><b>已入库资料</b><small>统一管理已发布到 pgvector 与关键词索引的文档</small></div><div class="admin-file-list__tools"><input v-model.trim="knowledgeSearch" type="search" placeholder="搜索标题、文件名或状态" aria-label="搜索知识文件" /><span>{{ filteredKnowledgeFiles.length }} / {{ knowledgeFiles.length }} 个文件</span></div></div><p v-if="!knowledgeFiles.length" class="admin-file-empty">暂无已入库文件。</p><p v-else-if="!filteredKnowledgeFiles.length" class="admin-file-empty">没有匹配的知识文件。</p><div v-else class="admin-file-table" role="table" aria-label="知识文件清单"><div class="admin-file-table__row admin-file-table__row--header" role="row"><span>资料</span><span>索引状态</span><span>切片</span><span>摘要</span><span>最近更新</span><span>操作</span></div><article v-for="file in filteredKnowledgeFiles" :key="file.id" class="admin-file-table__row" role="row"><div class="admin-file-identity"><b>{{ file.title }}</b><small>{{ file.original_filename || file.filename }} · {{ (file.size_bytes / 1024).toFixed(1) }} KB</small></div><span class="knowledge-status" :class="`knowledge-status--${file.ingest_status || 'indexed'}`">{{ knowledgeStatusLabel(file.ingest_status) }}</span><span>{{ file.chunk_count }} 段</span><code>{{ knowledgeDigest(file) }}</code><time>{{ new Date(file.last_indexed_at || file.uploaded_at).toLocaleString('zh-CN', { month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit' }) }}</time><div class="admin-file-actions"><button type="button" class="batch-keep" :disabled="knowledgeDetailLoading" @click="viewKnowledgeFile(file)">查看</button><button type="button" class="batch-retry" :disabled="knowledgeMutatingId === file.id" @click="editKnowledgeFile(file)">修改</button><button type="button" class="batch-skip" :disabled="knowledgeMutatingId === file.id" @click="deleteKnowledgeFile(file)">删除</button></div></article></div></div>
           <p v-if="historyError" class="session-error">{{ historyError }}</p>
         </section>
-        <section v-else class="admin-stage admin-review-stage">
+        <ModelUsageDashboard v-else-if="adminSection === 'model-usage' && isAdmin" :load="api.getModelUsage" />
+        <section v-else-if="adminSection === 'reviews'" class="admin-stage admin-review-stage">
           <p class="eyebrow">CONTROLLED RELEASE</p><h1>只在真正需要人工判断时介入。</h1><p>普通资料不足会直接安全答复用户；高风险、提示词注入、冲突来源或关键工具失败才进入这里。候选正文只对管理员可见。</p>
           <div class="admin-review-toolbar"><div><b>待处理任务</b><small>{{ reviewTasks.length }} 项</small></div><button class="send send--secondary" type="button" :disabled="reviewLoading" @click="refreshReviews">{{ reviewLoading ? '刷新中…' : '刷新队列' }}</button></div>
           <p v-if="!reviewTasks.length" class="admin-review-empty">{{ reviewLoading ? '正在读取审核任务…' : '当前没有待审核内容。' }}</p>

@@ -15,6 +15,7 @@ export type RobotProduct = {
   floor: string
   care: string
   heroIndex: number
+  referencePriceCny: number
   featured?: boolean
   guide?: {
     pick: [title: string, detail: string]
@@ -23,35 +24,37 @@ export type RobotProduct = {
   }
 }
 
+// Suggested CNY figures: original six from data/catalog/zenmop_robot_catalog.md;
+// new three from the suggested-retail table in ZENMOP-Guide.docx V1.0.
 // The customer-service recommendation scope is intentionally separate from the storefront.
 export const recommendationProducts: RobotProduct[] = [
   {
-    id: 's8-luna', image: robotImages['s8-luna'].src, modelUrl: robotModels['s8-luna'], name: 'S8 皓月', subtitle: '夜间清扫与集尘',
+    id: 's8-luna', referencePriceCny: 2999, image: robotImages['s8-luna'].src, modelUrl: robotModels['s8-luna'], name: 'S8 皓月', subtitle: '夜间清扫与集尘',
     description: '希望少些清扫声、少几次手动倒灰？这款把静音运行、激光导航、自动集尘和拖布热风烘干放在一起。', stat: '自动集尘', accent: '#d9b07a',
     features: ['静音运行', '激光导航', '自动集尘', '拖布热风烘干'], scene: '夜间清洁、婴幼儿家庭', floor: '日常清扫区域', care: '减少维护频率', heroIndex: 0, featured: true,
   },
   {
-    id: 'x9-obsidian', image: robotImages['x9-obsidian'].src, modelUrl: robotModels['x9-obsidian'], name: 'X9 曜石', subtitle: '全屋导航旗舰',
+    id: 'x9-obsidian', referencePriceCny: 4299, image: robotImages['x9-obsidian'].src, modelUrl: robotModels['x9-obsidian'], name: 'X9 曜石', subtitle: '全屋导航旗舰',
     description: '全屋激光建图、双旋拖布、地毯识别、自动上下水接口，适合多房间的大户型家庭。', stat: '多房间建图', accent: '#7ec5d7',
     features: ['全屋激光建图', '双旋拖布', '地毯识别', '自动上下水接口'], scene: '多房间、养宠家庭', floor: '地毯与其他清扫区域', care: '大户型高频深度清洁', heroIndex: 1, featured: true,
   },
   {
-    id: 'm6-terra', image: robotImages['m6-terra'].src, modelUrl: robotModels['m6-terra'], name: 'M6 霞陶', subtitle: '地面精细护理',
+    id: 'm6-terra', referencePriceCny: 2499, image: robotImages['m6-terra'].src, modelUrl: robotModels['m6-terra'], name: 'M6 霞陶', subtitle: '地面精细护理',
     description: '高扭矩滚刷、可调水量、木地板保护、分区清洁，适合混合地面。', stat: '可调水量', accent: '#c9825d',
     features: ['高扭矩滚刷', '可调水量', '木地板保护', '分区清洁'], scene: '混合地面、重视地面护理的家庭', floor: '木地板和瓷砖', care: '按区域选择设置，具体以控制端为准', heroIndex: 2, featured: true,
   },
   {
-    id: 's8-air', image: robotImages['s8-air'].src, modelUrl: robotModels['s8-air'], name: 'S8 Air', subtitle: '小户型轻量方案',
+    id: 's8-air', referencePriceCny: 1999, image: robotImages['s8-air'].src, modelUrl: robotModels['s8-air'], name: 'S8 Air', subtitle: '小户型轻量方案',
     description: '机身轻薄、支持基础扫拖、边角清洁优化，适合小户型和租住空间。', stat: '轻薄扫拖', accent: '#b9996d',
     features: ['轻薄机身', '基础扫拖', '边角清洁优化'], scene: '小户型、租住空间', floor: '小面积日常清扫区域', care: '日常维护与边角清扫', heroIndex: 0,
   },
   {
-    id: 'x9-edge', image: robotImages['x9-edge'].src, modelUrl: robotModels['x9-edge'], name: 'X9 Edge', subtitle: '边角强化清洁',
+    id: 'x9-edge', referencePriceCny: 3599, image: robotImages['x9-edge'].src, modelUrl: robotModels['x9-edge'], name: 'X9 Edge', subtitle: '边角强化清洁',
     description: '贴边清洁、障碍物避让、强吸力和地毯增压，适合复杂家具布局。', stat: '贴边清洁', accent: '#679fb1',
     features: ['贴边清洁', '障碍物避让', '强吸力', '地毯增压'], scene: '家具密集、边角积灰、养宠家庭', floor: '地毯和硬地面', care: '贴边清洁与地毯增压', heroIndex: 1,
   },
   {
-    id: 'm6-mini', image: robotImages['m6-mini'].src, modelUrl: robotModels['m6-mini'], name: 'M6 Mini', subtitle: '公寓轻巧扫拖',
+    id: 'm6-mini', referencePriceCny: 1599, image: robotImages['m6-mini'].src, modelUrl: robotModels['m6-mini'], name: 'M6 Mini', subtitle: '公寓轻巧扫拖',
     description: '紧凑机身、低噪扫拖和定时任务，适合单身公寓和卧室清洁。', stat: '定时扫拖', accent: '#ad7057',
     features: ['紧凑机身', '低噪扫拖', '定时任务'], scene: '单身公寓和卧室', floor: '小面积日常清扫区域', care: '低噪扫拖与定时清洁', heroIndex: 2,
   },
@@ -65,7 +68,7 @@ const modelAssets = (id: string) => ({
 export const products: RobotProduct[] = [
   ...recommendationProducts,
   {
-    id: 's8-echo', ...modelAssets('s8-echo'), name: 'S8 回声', subtitle: '单房间按键干扫',
+    id: 's8-echo', referencePriceCny: 699, ...modelAssets('s8-echo'), name: 'S8 回声', subtitle: '单房间按键干扫',
     description: '凸起大键控制开始和暂停，凹面小键请求回座。日常干扫用实体键操作；首次设置是否需要手机暂未确认。',
     stat: '双实体按键', accent: '#899982', features: ['凸面启停键', '凹面回座键', '半月充电座'],
     scene: '卧室、书房等单个房间的日常干扫', floor: '干燥平整的硬质地面', care: '浮灰与干燥碎屑', heroIndex: 0,
@@ -76,7 +79,7 @@ export const products: RobotProduct[] = [
     },
   },
   {
-    id: 'x9-comb', ...modelAssets('x9-comb'), name: 'X9 梳影', subtitle: '毛发清扫与滚刷维护',
+    id: 'x9-comb', referencePriceCny: 999, ...modelAssets('x9-comb'), name: 'X9 梳影', subtitle: '毛发清扫与滚刷维护',
     description: '把毛发清扫和扫后清理放在一起设计：底部分段胶刷具备可拆端盖，方便查看刷端是否缠毛。',
     stat: '分段胶刷', accent: '#6d828b', features: ['毛发干扫', '分段胶刷', '可拆刷端盖'],
     scene: '掉发较多或宠物换毛时的日常干扫', floor: '干燥平整的硬质地面', care: '毛发、浮灰及刷端维护', heroIndex: 1,
@@ -87,7 +90,7 @@ export const products: RobotProduct[] = [
     },
   },
   {
-    id: 'm6-spot', ...modelAssets('m6-spot'), name: 'M6 方糖', subtitle: '人在场的短程点扫',
+    id: 'm6-spot', referencePriceCny: 399, ...modelAssets('m6-spot'), name: 'M6 方糖', subtitle: '人在场的短程点扫',
     description: '用方形点扫键清理餐椅旁、门口的干碎屑。清扫范围只是一小块，完成后由人取回。',
     stat: '短程点扫', accent: '#c68b68', features: ['方形点扫键', '短程局部清洁', '无主滚刷吸口'],
     scene: '餐椅旁或门口一小块区域的饭后与进门清洁', floor: '干燥平整的硬质地面', care: '面包屑、干燥颗粒和浮灰', heroIndex: 2,

@@ -1,241 +1,305 @@
 <script setup lang="ts">
-import { computed, defineAsyncComponent, ref } from 'vue'
-import { featureGuide, products, type RobotProduct } from './product-catalog'
+import { computed, defineAsyncComponent, nextTick, ref } from 'vue'
+import { products, type RobotProduct } from './product-catalog'
+import { productStory } from './product-story'
 
 const Product3DViewer = defineAsyncComponent(() => import('./Product3DViewer.vue'))
 const props = defineProps<{ product: RobotProduct; fromChat: boolean }>()
 const emit = defineEmits<{ back: []; consult: []; select: [id: string]; viewModel: [id: string] }>()
-const series = computed(() => props.product.id.split('-')[0].toUpperCase())
-const siblings = computed(() => products.filter(item => item.id.startsWith(series.value.toLowerCase() + '-')))
-const mode = ref<'3d' | 'image'>('3d')
+const sku = computed(() => props.product.id.toUpperCase())
+const series = computed(() => sku.value.split('-')[0])
+const priceNumber = new Intl.NumberFormat('zh-CN')
+const referencePrice = computed(() => priceNumber.format(props.product.referencePriceCny))
+const story = computed(() => productStory(props.product))
+const siblings = computed(() => [props.product, ...products.filter(item =>
+  item.id !== props.product.id && item.id.startsWith(series.value.toLowerCase() + '-'))])
+const view = ref<'3d' | 'top' | 'bottom'>('3d')
+const views = [['3d', '3D 效果'], ['top', '俯视'], ['bottom', '机底']] as const
+const still = ref<{ image: string; alt: string } | null>(null)
 const fallback = ref(false)
 let modelSeen = false
-
-// Buying questions only. Do not infer dimensions, compatibility or service
-// promises that are missing from the approved catalog.
-const checks: Record<string, [string, string]> = {
-  's8-luna': ['夜间清洁', '如果在家人休息时使用，除了清扫声，也要确认集尘和烘干时的声音。'],
-  's8-air': ['家具底部', '量一下沙发和床底最矮处的净高，再核对机身高度。薄机身不等于一定能进。'],
-  'x9-obsidian': ['基站位置', '考虑使用自动上下水前，先确认预留位置附近的水源、排水和电源条件。'],
-  'x9-edge': ['复杂边角', '留意桌椅腿间的最短距离、墙角和地垫边缘，选购时逐一核对通行条件。'],
-  'm6-terra': ['混合地面', '先区分哪些房间能湿拖，再按地板养护要求考虑不同区域的用水量。'],
-  'm6-mini': ['小空间', '想好常放充电座的位置，量一量附近的通道，再确认能否顺利进出。'],
-}
 
 function scrollToSection(id: string) {
   const reduced = globalThis.matchMedia('(prefers-reduced-motion: reduce)').matches
   globalThis.document.getElementById(id)?.scrollIntoView({ block: 'start', behavior: reduced ? 'instant' : 'smooth' })
 }
 function reportReady() {
-  if (modelSeen || mode.value !== '3d') return
+  if (modelSeen) return
   modelSeen = true
   emit('viewModel', props.product.id)
+}
+function setView(next: typeof view.value) {
+  still.value = null
+  view.value = next
+}
+function showDetail(image: string, alt: string) {
+  still.value = { image, alt }
+  void nextTick(() => {
+    globalThis.document.getElementById('product-overview')?.focus({ preventScroll: true })
+    scrollToSection('product-overview')
+  })
+}
+function showBottom() {
+  if (fallback.value) return showDetail(story.value.bottom, '机底')
+  setView('bottom')
+  scrollToSection('product-overview')
 }
 </script>
 
 <template>
   <main data-product-page tabindex="-1" class="product-page" aria-labelledby="product-title">
-    <header>
+    <header id="product-top">
       <div class="wrap bar">
+        <b>
+          <svg width="28" height="28" viewBox="0 0 32 32" fill="none" stroke="currentColor" stroke-width="2.6" aria-hidden="true">
+            <circle cx="16" cy="16" r="13"/><path d="M10 10H22L10 22H22" stroke-linejoin="round"/><circle cx="23" cy="7" r="3" fill="currentColor" stroke="none"/>
+          </svg>
+          智扫通 <small>ZENMOP</small>
+        </b>
         <button type="button" @click="emit('back')">← 返回{{ fromChat ? '对话' : '产品展厅' }}</button>
-        <b>智扫通 <small>ZENMOP</small></b>
       </div>
     </header>
     <div class="wrap">
-      <p class="path">扫地机器人 › {{ series }} 系列 › {{ product.id.toUpperCase() }}</p>
-      <div id="product-overview" class="hero">
+      <p class="path">扫地机器人 <span>›</span> {{ series }} 系列 <span>›</span> {{ product.name.slice(3) }} {{ sku }}</p>
+      <div id="product-overview" tabindex="-1" class="hero">
         <div class="gallery">
-          <Product3DViewer
-            v-if="mode === '3d'" :model-url="product.modelUrl" :product-name="product.name"
-            :accent="product.accent" :fallback-image="product.image" @ready="reportReady" @fallback="fallback = $event"
-          />
-          <div v-else class="still"><img :src="product.image" :alt="product.name + ' 产品图'" /></div>
-          <div v-if="!fallback" class="toggle" role="group" aria-label="产品展示方式">
-            <button type="button" :aria-pressed="mode === '3d'" @click="mode = '3d'">3D 效果</button>
-            <button type="button" :aria-pressed="mode === 'image'" @click="mode = 'image'">产品图</button>
+          <Product3DViewer v-show="!still" :model-url="product.modelUrl" :product-name="product.name"
+            :accent="product.accent" :fallback-image="product.image" :view="view"
+            @home="setView('3d')" @ready="reportReady" @fallback="fallback = $event" />
+          <div v-if="still" class="still">
+            <img :src="still.image" :alt="product.name + ' ' + still.alt" />
+            <b>{{ still.alt }}</b>
+          </div>
+          <div v-if="!fallback || still" class="toggle" role="group" aria-label="产品展示方式">
+            <template v-if="!fallback">
+              <button v-for="[id, name] in views" :key="id" type="button" :aria-pressed="!still && id === view" @click="setView(id)">{{ name }}</button>
+              <button v-if="product.guide" type="button" :aria-pressed="still?.image === story.cards[1].image" @click="still = story.cards[1]">{{ series === 'S8' ? '尘盒' : series === 'X9' ? '胶刷' : '握槽' }}</button>
+              <button v-if="product.guide" type="button" :aria-pressed="still?.image === story.cards[2].image" @click="still = story.cards[2]">充电座</button>
+              <button v-else type="button" :aria-pressed="still?.image === product.image" @click="still = { image: product.image, alt: '产品图' }">产品图</button>
+            </template>
+            <button v-else type="button" @click="still = null">返回产品图</button>
           </div>
         </div>
         <article>
-          <div class="code">{{ product.id.toUpperCase() }}</div>
-          <h1 id="product-title">{{ product.name }}</h1>
-          <h2>{{ product.subtitle }}</h2>
+          <div class="model"><b>{{ sku }}</b><h1 id="product-title"><span class="prefix">{{ series + ' ' }}</span>{{ product.name.slice(3) }}</h1></div>
+          <p class="headline">{{ story.headline[0] }}<br />{{ story.headline[1] }}<span>。</span></p>
+          <h2>{{ product.id === 's8-echo' ? '给硬质地面日常干扫的家用扫地机' : product.subtitle }}</h2>
           <p>{{ product.description }}</p>
-          <button class="learn" type="button" @click="scrollToSection('product-features')">了解每项功能怎么用 ↓</button>
-          <div class="source-note">
-            <strong>项目目录参考，待正式资料核实</strong>
-            <span>功能与场景说明仅供选型参考，价格和适用面积尚未核实。</span>
+          <div class="reference-price" data-reference-price>
+            <span>建议参考价</span>
+            <strong>{{ referencePrice }} <small>元</small></strong>
+            <small class="price-note">项目定价参考，非实际售价</small>
           </div>
+          <dl class="facts"><div v-for="[key,value] in story.facts" :key="key"><dt>{{ key }}</dt><dd>{{ value }}</dd></div></dl>
           <div class="actions">
             <button v-if="product.guide" type="button" class="primary" @click="scrollToSection('product-support')">使用说明 ↓</button>
             <button v-else type="button" class="primary" @click="emit('consult')">咨询这款 ↗</button>
-            <button type="button" @click="scrollToSection('product-compare')">同系列对比 ↓</button>
+            <button v-if="product.guide" type="button" @click="scrollToSection('product-features')">看功能与限制 ↓</button>
+            <button v-else type="button" @click="scrollToSection('product-compare')">同系列对比 ↓</button>
           </div>
+          <p class="source-note">项目目录参考，待正式资料核实。{{ story.limit }}</p>
         </article>
       </div>
       <nav aria-label="商品详情章节">
-        <button type="button" @click="scrollToSection('product-features')">功能解读</button>
-        <button type="button" @click="scrollToSection('product-fit')">使用场景</button>
+        <button type="button" @click="scrollToSection('product-features')">功能与限制</button>
+        <button type="button" @click="scrollToSection('product-fit')">结构规格</button>
         <button type="button" @click="scrollToSection('product-compare')">机型对比</button>
         <button type="button" @click="scrollToSection('product-support')">{{ product.guide ? '使用与维护' : '耗材与售后' }}</button>
       </nav>
       <section id="product-features">
-        <div class="code">01 / FEATURES</div><h2>这些功能能帮你做什么？</h2>
+        <div class="code">01 / WHAT IT DOES</div><h2>{{ story.topic }}</h2>
         <div class="features">
-          <div v-for="(feature, i) in product.features" :key="feature" class="feature">
-            <div class="code">0{{ i + 1 }}</div>
-            <h3>{{ feature }}</h3>
-            <p>{{ featureGuide[feature][0] }}</p>
-            <p class="limit">{{ featureGuide[feature][1] }}</p>
+          <div v-for="card in story.cards" :key="card.title" class="feature">
+            <img :src="card.image" :alt="sku + ' ' + card.alt" loading="lazy" />
+            <h3>{{ card.title }}</h3>
+            <p>{{ card.text }}{{ card.limit }}</p>
+            <button type="button" @click="showDetail(card.image, card.alt)">看{{ card.alt }} ↗</button>
           </div>
+        </div>
+        <div class="limits">
+          <div><h3>能做什么</h3><p>{{ product.subtitle }}，适合{{ product.scene }}。</p></div>
+          <div><h3>使用限制</h3><p>{{ story.limit }}</p></div>
+          <div><h3>还要确认</h3><p>{{ story.check }}</p></div>
         </div>
       </section>
       <section id="product-fit">
-        <div class="code">02 / AT HOME</div><h2>适合你家吗？</h2>
+        <div class="code">02 / DIMENSIONS</div><h2>看懂机底，也看放不放得下</h2>
         <div class="fit">
-          <dl>
-            <div><dt>适用场景</dt><dd>{{ product.scene }}</dd></div>
-            <div><dt>清扫区域</dt><dd>{{ product.floor }}</dd></div>
-            <div><dt>清洁重点</dt><dd>{{ product.care }}</dd></div>
-            <div><dt>选型参考</dt><dd>{{ product.stat }}</dd></div>
-          </dl>
-          <div v-if="product.guide" class="check">
-            <h3>{{ product.guide.pick[0] }}</h3>
-            <p>{{ product.guide.pick[1] }}</p>
+          <div class="check">
+            <img :src="story.bottom" :alt="sku + ' 机底外观'" loading="lazy" />
+            <h3>机底铭牌怎么看？</h3>
+            <p>安全关机并停稳后，核对包装或机底铭牌上的完整型号 {{ sku }}。只看 {{ series }} 系列，容易把不同机型的配件混在一起。</p>
+            <button type="button" @click="showBottom">{{ fallback ? '查看机底图' : '在 3D 中查看机底' }} ↗</button>
           </div>
-          <div v-else-if="checks[product.id]" class="check">
-            <h3>选购前先看：{{ checks[product.id][0] }}</h3>
-            <p>{{ checks[product.id][1] }}</p>
+          <div class="specs">
+            <h3>{{ story.dimensions ? '参考尺寸与部件' : '选型与摆放参考' }}</h3>
+            <dl v-if="story.dimensions">
+              <div v-for="[key, value] in story.dimensions" :key="key"><dt>{{ key }}</dt><dd>{{ value }}</dd></div>
+              <div><dt>续航、噪声</dt><dd>尚无实测数据</dd></div>
+            </dl>
+            <dl v-else>
+              <div><dt>适用场景</dt><dd>{{ product.scene }}</dd></div>
+              <div><dt>清扫区域</dt><dd>{{ product.floor }}</dd></div>
+              <div><dt>清洁重点</dt><dd>{{ product.care }}</dd></div>
+              <div><dt>主机尺寸</dt><dd>待核实，请勿按外观图估算</dd></div>
+            </dl>
+            <p v-if="story.dimensions">以上为设计目标，不是实测值。请另留转弯和开盖空间。</p>
           </div>
         </div>
       </section>
       <section id="product-compare">
-        <div class="code">03 / COMPARE</div><h2>同是 {{ series }}，怎么选？</h2>
+        <div class="code">03 / COMPARISON</div>
+        <h2>同是 {{ series }}，家里更需要哪一款？</h2>
         <div class="compare">
-          <div v-for="item in siblings" :key="item.id" class="choice" :class="{ current: item.id === product.id }">
-            <img :src="item.image" :alt="item.name" loading="lazy" />
-            <div>
-              <div class="code">{{ item.id.toUpperCase() }}</div><h3>{{ item.name }}</h3>
-              <p>{{ item.subtitle }} · {{ item.stat }}</p>
-              <p>{{ item.scene }}</p>
-              <small v-if="item.id === product.id">当前机型</small>
-              <button v-else type="button" @click="emit('select', item.id)">查看 {{ item.name }} →</button>
-            </div>
-          </div>
+          <table>
+            <thead><tr><th>完整型号</th><th>关注点</th><th>适合场景</th></tr></thead>
+            <tbody>
+              <tr v-for="item in siblings" :key="item.id" class="choice" :class="{ current: item.id === product.id }">
+                <th scope="row">
+                  <span v-if="item.id === product.id" aria-current="true">{{ item.id.toUpperCase() }} <span class="name">{{ item.name }}</span></span>
+                  <button v-else type="button" :aria-label="'查看 ' + item.name" @click="emit('select', item.id)">{{ item.id.toUpperCase() }} <span class="name">{{ item.name }}</span> ↗</button>
+                </th>
+                <td>{{ item.stat }}</td><td>{{ item.scene }}</td>
+              </tr>
+            </tbody>
+          </table>
         </div>
       </section>
-      <section id="product-support">
-        <div class="code">04 / SUPPORT</div><h2>{{ product.guide ? '使用与维护' : '耗材与售后' }}</h2>
-        <div v-if="product.guide" class="support guide-support">
+      <section id="product-support" class="support">
+        <h2>{{ product.guide ? '使用与维护' : '耗材与售后' }}</h2>
+        <template v-if="product.guide">
           <div><h3>日常怎么用</h3><p>{{ product.guide.use }}</p></div>
           <div><h3>清洁与保养</h3><p>{{ product.guide.maintenance }}</p></div>
-          <div><h3>出现安全异常时</h3><p>有焦味、异常发热、冒烟时先远离，不要触碰、拆卸或继续使用。若有烟雾或明火，离开现场并联系当地消防救援。</p></div>
-        </div>
-        <div v-else class="support">
-          <div><h3>仅在安全时核对型号</h3><p>若有冒烟、焦味或异常过热，请先远离并停止使用，不要翻看机底，请转人工处理。安全时再核对包装或机底铭牌。</p></div>
-          <div><h3>咨询时，带上这两条信息</h3><p>请说明设备的完整型号和需要确认的配件或故障现象。同系列的滤网或滚刷不一定通用。</p></div>
-          <button type="button" @click="emit('consult')">去咨询 ↗</button>
-        </div>
+          <p class="safety">出现焦味、异常发热或冒烟时，请先远离，不要触碰、拆卸或继续使用。若有烟雾或明火，离开现场并联系当地消防救援。</p>
+        </template>
+        <template v-else>
+          <div><h3>仅在安全时核对型号</h3><p>若有冒烟、焦味或异常过热，请先远离并停止使用，不要翻看机底，请转人工处理。</p></div>
+          <div><h3>咨询时，带上这两条信息</h3><p>说明完整型号和需要确认的配件或故障现象。同系列的滤网或滚刷不一定通用。</p><button type="button" @click="emit('consult')">去咨询 ↗</button></div>
+        </template>
       </section>
-      <footer><span>智扫通 / {{ product.id.toUpperCase() }}</span><button type="button" @click="scrollToSection('product-overview')">回到顶部 ↑</button></footer>
+      <footer><span>智扫通 · {{ sku }} 外观与操作示意</span><button type="button" @click="scrollToSection('product-top')">回到顶部 ↑</button></footer>
     </div>
   </main>
 </template>
-
 <style scoped>
-.product-page { min-height: 100svh; background: #eee2d1; color: #38291e; font: 15px/1.6 var(--font-ui); outline: none; }
-.wrap { width: min(1160px, 91%); margin: auto; }
-header { background: #fbf4e9; color: #503929; }
-.bar, footer, .actions, nav, .toggle { display: flex; align-items: center; justify-content: space-between; gap: 10px; }
-.bar { height: 66px; }
-.bar b { font-size: 20px; }
-.bar small { color: #735740; font: bold 12px Arial; letter-spacing: .14em; }
-button { border: 0; background: none; color: inherit; padding: 9px 0; white-space: nowrap; }
-button:hover { text-decoration: underline; text-underline-offset: 4px; }
-button:focus-visible { outline: 2px solid #795434; outline-offset: 3px; }
-h1, h2, h3, p, dl, dd { margin: 0; }
-.path { font-size: 13px; padding: 20px 0; color: #6b5543; }
-.hero, .choice, dl, nav { background: #fffaf0; border-radius: 22px; border: 1px solid #dfc7a9; }
-.hero, .fit, .compare, .support { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 18px; }
-.hero { grid-template-columns: 58% 42%; overflow: hidden; gap: 0; scroll-margin: 80px; }
-.gallery { position: relative; display: grid; isolation: isolate; background: radial-gradient(ellipse at 50% 72%, #dfc7a9 0, #eadac4 38%, #f4eadb 78%); }
-.still { position: relative; min-height: 440px; }
-.still img { position: absolute; inset: 5% 8% 18%; width: 84%; height: 77%; object-fit: contain; filter: drop-shadow(0 28px 16px #432d1c52); }
-.toggle { position: absolute; bottom: 18px; left: 50%; transform: translateX(-50%); gap: 4px; z-index: 2; padding: 4px; border-radius: 30px; background: #fffaf0d9; }
-.toggle button { border-radius: 30px; padding: 8px 19px; font-size: 13px; }
-.toggle [aria-pressed=true], .actions .primary { color: #fff8ec; background: #5a3d2a; }
-article { padding: 44px 38px; align-self: center; }
-.code { font: 700 12px Arial; color: #74543c; letter-spacing: .11em; }
-h1 { font-size: clamp(40px, 4.8vw, 61px); line-height: 1.13; letter-spacing: -.04em; margin: 17px 0; }
-h2 { font-size: 27px; margin: 5px 0 17px; }
-article h2 { font-size: 21px; margin: 0 0 8px; }
-article p, .choice p, .check p { color: #6b5543; line-height: 1.75; }
-.learn { font-weight: 600; font-size: 14px; color: #684630; padding-top: 14px; }
-.features { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(235px, 100%), 1fr)); gap: 12px; }
-.feature { display: flex; flex-direction: column; padding: 20px; border-radius: 17px; border: 1px solid #dfc7a9; background: #fffaf0; }
-.feature h3 { margin: 5px 0 7px; }
-.feature p { color: #533d2a; font-size: 14px; line-height: 1.7; padding-bottom: 13px; }
-.feature .limit { border-top: 1px solid #eadac4; margin-top: auto; padding: 11px 0 0; color: #765d49; font-size: 13px; }
-.source-note { display: grid; gap: 4px; font-size: 13px; color: #684630; background: #f7eee1; padding: 12px 14px; margin: 13px 0 18px; border-left: 3px solid #9b7455; border-radius: 0 10px 10px 0; }
-.source-note span { font-size: 12px; line-height: 1.6; color: #6b5543; }
-.choice small { color: #765d49; font: 12px var(--font-ui); }
-.actions { justify-content: flex-start; flex-wrap: wrap; margin-bottom: 10px; }
-.actions button, .support button { padding: 12px 18px; background: #f4eadb; color: #503929; font-weight: 600; border-radius: 11px; font-size: 14px; }
-nav { margin-top: 18px; position: sticky; top: 0; z-index: 5; justify-content: space-around; font-size: 14px; padding: 6px; border-radius: 12px; }
-.wrap > section { margin-top: 34px; scroll-margin: 78px; }
-dl, .check, .choice, .support { padding: 25px; border-radius: 17px; }
-dl > div { display: flex; gap: 32px; padding: 9px 0; border-bottom: 1px solid #eadac4; }
-dl > div:last-child { border: 0; }
-dt { flex: none; color: #765d49; }
-dd { font-weight: 600; }
-.check { display: grid; align-content: center; background: #f7eee1; }
-.check p, .support p { margin-top: 8px; }
-.choice { display: flex; align-items: center; gap: 6%; }
-.choice img { width: 36%; filter: drop-shadow(0 14px 10px #432d1c2c); }
-.choice h3 { margin: 6px 0; }
-.choice p, .choice button { font-size: 14px; }
-.choice button { color: #684630; font-weight: bold; }
-.choice.current { border-color: #9b7455; }
-.support { grid-template-columns: 1fr 1fr auto; align-items: center; gap: 26px; background: #5a3d2a; color: #fff8ec; }
-.support p { color: #f7eee1; font-size: 14px; }
-@media (min-width: 1080px) {
-  .compare, .guide-support { grid-template-columns: repeat(3, minmax(0, 1fr)); }
+.product-page { min-height:100svh; background:#eee2d1; color:#38291e; font:15px/1.6 "PingFang SC","Microsoft YaHei","Noto Sans CJK SC",sans-serif; outline:none; }
+.wrap { width:min(1160px,91%); margin:auto; }
+header,.support { background:#5a3d2a; color:#fff8ec; }
+.bar,.bar b,footer,.model,.actions,nav,.toggle { display:flex; align-items:center; gap:10px; }
+.bar,footer { justify-content:space-between; font-size:13px; }
+.bar { height:65px; }
+.bar b { font-size:20px; letter-spacing:.06em; }
+.bar small { color:#f0d5b3; font:bold 12px Arial; letter-spacing:.17em; }
+button { border:0; background:none; color:inherit; padding:8px 0; cursor:pointer; font:inherit; }
+button:hover { text-decoration:underline; text-underline-offset:4px; }
+button:focus-visible { outline:2px solid currentColor; outline-offset:3px; }
+h1,h2,h3,p,dl,dd { margin:0; }
+.path { font-size:13px; padding:18px 0; color:#6b5543; }
+.path span { padding:0 10px; }
+.hero,.feature,.specs,.compare,nav { background:#fffaf0; border-radius:18px; border:1px solid #dfc7a9; }
+.hero,.features,.limits,.fit,.support { display:grid; gap:16px; }
+.hero { grid-template-columns:58% 42%; overflow:hidden; gap:0; scroll-margin:75px; border-radius:24px; outline:none; }
+.gallery { position:relative; display:grid; isolation:isolate; background:radial-gradient(ellipse 110% 115% at 32% -7%,#fff9ec,#f4eadb 39%,#eadac4 75%,#dfc7a9); }
+.still { min-height:455px; position:relative; }
+.still img { position:absolute; inset:5% 4% 16%; width:92%; height:79%; object-fit:contain; }
+.still b { position:absolute; bottom:13%; width:100%; text-align:center; font-size:12px; }
+.toggle { position:absolute; inset:auto 0 13px; justify-content:center; z-index:2; gap:6px; }
+.toggle button { background:#fffaf0db; border-radius:30px; padding:8px 15px; font-size:13px; white-space:nowrap; }
+.toggle [aria-pressed=true],.actions .primary { color:#fff8ec; background:#5a3d2a; }
+article { padding:clamp(21px,2.75vw,36px); align-self:center; }
+.model { color:#795434; font-size:16px; letter-spacing:.035em; }
+h1 { font-size:inherit; }
+.prefix { position:absolute; clip-path:inset(50%); }
+.headline { font-size:clamp(32px,4.3vw,57px); line-height:1.08; font-weight:800; letter-spacing:-.062em; margin:14px 0; color:#38291e; }
+.headline span { color:#ab683c; }
+h2 { font-size:clamp(23px,2.35vw,29px); line-height:1.35; margin:8px 0 18px; letter-spacing:-.025em; }
+article h2 { font-size:18px; margin:0 0 9px; }
+article p,.feature p,.limits p,.check p,.specs p { color:#6b5543; font-size:14px; line-height:1.7; }
+dl > div { display:grid; grid-template-columns:30% 1fr; gap:8px; padding:10px 0; border-bottom:1px solid #eadac4; font-size:14px; }
+dt { font-weight:650; }
+.reference-price { display:flex; flex-wrap:wrap; align-items:baseline; gap:2px 9px; margin:12px 0 0; color:#795434; }
+.reference-price > span { font-size:12px; font-weight:650; }
+.reference-price strong { color:#754724; font-size:clamp(21px,2.45vw,28px); line-height:1.2; font-variant-numeric:tabular-nums; }
+.reference-price small { font-size:12px; }
+.price-note { color:#6b5543; }
+.facts { margin:13px 0 15px; border-top:1px solid #eadac4; }
+.facts > div { grid-template-columns:65px 1fr; padding:6px 0; font-size:13px; }
+.actions { flex-wrap:wrap; }
+.actions button { padding:11px 18px; background:#f4eadb; color:#503929; font-weight:600; border-radius:11px; font-size:14px; }
+.source-note,.specs p { font-size:12px; margin-top:12px; }
+nav { margin-top:18px; position:sticky; top:0; z-index:5; justify-content:space-around; font-weight:650; font-size:14px; padding:6px; border-radius:12px; }
+.wrap > section { margin-top:40px; scroll-margin:74px; }
+.code { font:700 11px Arial; color:#785534; letter-spacing:.17em; }
+.features { grid-template-columns:repeat(auto-fit,minmax(min(235px,100%),1fr)); }
+.feature { display:flex; flex-direction:column; overflow:hidden; }
+.feature img { width:100%; aspect-ratio:2/1; object-fit:cover; background:#ebdbc3; }
+h3 { font-size:17px; }
+.feature h3 { margin:18px 19px 6px; }
+.feature p { margin:0 19px 5px; }
+.feature button,.check button,.choice button,.support button { color:#764523; font-weight:650; font-size:14px; text-align:left; }
+.feature button { margin:auto 19px 13px; align-self:flex-start; }
+.limits,.check { background:#f7eee1; border-radius:16px; }
+.limits { margin-top:13px; padding:16px 20px; grid-template-columns:repeat(3,minmax(0,1fr)); gap:22px; }
+.limits h3 { font-size:14px; margin-bottom:3px; }
+.limits p { font-size:13px; }
+.fit { grid-template-columns:46% 1fr; }
+.check,.specs,.support { padding:22px; }
+.check img { display:block; width:100%; height:124px; object-fit:contain; margin-bottom:12px; }
+.check p,.support p { margin-top:6px; }
+.check button { padding-bottom:0; }
+.compare { padding:16px 25px; }
+table { width:100%; border-collapse:collapse; text-align:left; font-size:14px; }
+thead th { font-weight:500; color:#775d45; }
+th,td { padding:10px 6px; }
+th:first-child { width:31%; }
+th:nth-child(2) { width:22%; }
+tbody tr { border-top:1px solid #eadac4; }
+.choice button { padding:0; }
+.support { grid-template-columns:.8fr 1fr 1.1fr; align-items:start; gap:20px; padding:28px; border-radius:20px; }
+.support h2 { margin:0; }
+.support button { color:inherit; padding-bottom:0; }
+.support p { color:#f7eee1; font-size:14px; }
+.support .safety { grid-column:1/-1; border-top:1px solid #fff4df40; padding-top:13px; font-size:13px; margin:0; }
+footer { padding:14px 0 22px; color:#6b5543; }
+@media (max-width:1000px) {
+  .hero { grid-template-columns:53% 47%; }
+  article { padding:23px 18px; }
+  .actions button { padding:10px 12px; }
+  .facts > div { font-size:12px; grid-template-columns:52px 1fr; }
+  .features { gap:11px; }
 }
-@media (max-width: 1079px) {
-  .guide-support { grid-template-columns: minmax(0, 1fr); }
-}
-footer { padding: 17px 0 26px; font-size: 13px; color: #6b5543; }
-@media (max-width: 960px) {
-  .hero { grid-template-columns: 53% 47%; }
-  article { padding: 30px 20px; }
-  .actions button { padding: 12px; }
-  .choice { padding: 13px; }
-}
-@media (max-width: 750px) {
-  .wrap { width: 92%; }
-  .hero, .fit, .compare, .support { grid-template-columns: minmax(0, 1fr); }
-  .fit, .compare, .support { gap: 11px; }
-  .bar { height: 54px; font-size: 13px; }
-  .bar b { font-size: 17px; }
-  .path { padding: 14px 0; font-size: 12px; }
-  .still { min-height: clamp(286px, 87vw, 430px); }
-  .toggle { bottom: 9px; }
-  .toggle button { padding: 7px 13px; font-size: 12px; }
-  article { padding: 22px 18px; }
-  article p { font-size: 14px; }
-  article h2 { font-size: 18px; }
-  h1 { font-size: 37px; margin: 9px 0; }
-  h2 { font-size: 22px; margin-bottom: 11px; }
-  .source-note { margin: 6px 0 12px; padding: 9px 11px; }
-  .feature { padding: 16px; }
-  .feature h3 { margin: 0 0 6px; }
-  .feature .code { display: none; }
-  .feature p { padding-bottom: 7px; }
-  .feature .limit { padding: 7px 0 0; }
-  nav { gap: 3px; padding: 3px; font-size: 12px; }
-  .actions button { font-size: 13px; padding: 10px; }
-  dl, .check, .choice, .support { padding: 17px; font-size: 14px; }
-  .check, .support { gap: 14px; }
-  .support button { justify-self: start; }
-  footer { font-size: 11px; }
+@media (max-width:750px) {
+  .wrap { width:92%; }
+  .bar { height:54px; }
+  .bar b { font-size:16px; gap:6px; }
+  .bar small { font-size:10px; }
+  .bar svg { width:22px; }
+  .path { padding:13px 0; font-size:12px; }
+  .path span { padding:0 5px; }
+  .hero,.fit,.support,.limits { grid-template-columns:minmax(0,1fr); }
+  .still { min-height:clamp(286px,87vw,430px); }
+  .toggle { bottom:8px; gap:4px; }
+  .toggle button { padding:7px clamp(7px,2.55vw,14px); font-size:12px; }
+  .still b { bottom:15%; }
+  article { padding:19px 16px; }
+  .model { font-size:14px; }
+  .headline { font-size:clamp(28px,8.6vw,42px); margin:10px 0; }
+  article p,.feature p,.check p { font-size:13px; }
+  article h2 { font-size:16px; }
+  .actions button { font-size:13px; }
+  nav { gap:2px; font-size:12px; padding:6px 2px; margin-top:12px; }
+  .wrap > section { margin-top:28px; }
+  h2 { font-size:clamp(19px,5.65vw,22px); margin-bottom:12px; }
+  .feature h3 { margin:15px 16px 5px; }
+  .feature p { margin:0 16px; }
+  .feature button { margin:auto 16px 8px; }
+  .limits,.fit,.support { gap:12px; }
+  .limits,.check,.specs,.support { padding:17px; }
+  .compare { padding:10px 7px; }
+  th,td { padding:9px 4px; }
+  th:first-child { width:36%; overflow-wrap:anywhere; }
+  .choice .name { display:block; }
+  table,.choice button { font-size:12px; }
+  footer { font-size:11px; }
 }
 </style>

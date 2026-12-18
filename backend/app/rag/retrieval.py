@@ -7,8 +7,9 @@ from dataclasses import dataclass, replace
 from time import monotonic
 from typing import Any
 
+from ..core.circuit_breaker import CircuitBreaker
 from .evidence import assess_evidence
-from .lexical import tokenize
+from .lexical import lexical_query, tokenize
 from .models import RetrievalResult, ScoredChunk, SearchHit
 from .ports import (
     EmbeddingPort,
@@ -17,12 +18,17 @@ from .ports import (
     RetrieverPort,
     VectorStorePort,
 )
-from .query_rewrite import QueryRewriterPort
+from .query_rewrite import QueryRewriterPort, manual_vocabulary
 from .retrieval_planning import (
+    _QUERY_SECTION_MARKERS,
+    _hit_model,
     _requested_models,
     cohere_reranked_hits,
     ensure_explicit_model_coverage,
+    ensure_section_coverage,
+    guide_topics,
     is_collection_query,
+    manual_search_hint,
     route_candidates,
 )
 
@@ -73,6 +79,12 @@ class LexicalReranker:
         self, query: str, hits: Sequence[SearchHit], limit: int
     ) -> Sequence[SearchHit]:
         query_terms = set(tokenize(query))
+        manual_terms = set(tokenize(manual_vocabulary(lexical_query(query))))
+        models = _requested_models(query)
+        requested = models[0] if len(models) == 1 and not is_collection_query(query) else None
+        guides = guide_topics(query) if not models else ()
+        groups = [sections for markers, sections in _QUERY_SECTION_MARKERS
+                  if any(marker in query for marker in markers)]
         reranked: list[SearchHit] = []
         for hit in hits:
             document_terms = set(tokenize(hit.chunk.content))
@@ -89,6 +101,13 @@ class LexicalReranker:
             identity_overlap = (
                 len(query_terms & identity_terms) / len(query_terms) if query_terms else 0.0
             )
+            # A normalized candidate can otherwise be discarded again when
+            # multi-query fusion reranks everything against only the raw wording.
+            if manual_terms and manual_terms != query_terms:
+                overlap = max(overlap, len(manual_terms & document_terms) / len(manual_terms))
+                identity_overlap = max(
+                    identity_overlap, len(manual_terms & identity_terms) / len(manual_terms)
+                )
             # V3 ablation over the complete 24-document corpus showed that
             # generic body overlap was drowning out exact model/section
             # identity. This zero-token mix improved Recall@5, MRR and nDCG
@@ -97,6 +116,14 @@ class LexicalReranker:
                 1.0,
                 0.50 * overlap + 0.20 * hit.fused_score + 0.30 * identity_overlap,
             )
+            # Chinese nicknames and SKU codes are interchangeable identifiers.
+            # Only rank a matching section higher when both are resolved.
+            if requested and _hit_model(hit) == requested:
+                heading = str(hit.chunk.metadata.get("heading", ""))
+                section_match = any(section in heading for group in groups for section in group)
+                score = min(1.0, score + (0.16 if section_match else 0.04))
+            elif overlap and any(topic in hit.chunk.title for topic in guides):
+                score = min(1.0, score + 0.10)
             reranked.append(replace(hit, rerank_score=score))
         reranked.sort(key=lambda item: (-item.score, item.chunk.chunk_id))
         return tuple(reranked[:limit])
@@ -226,11 +253,17 @@ class HybridRetriever:
         candidate_limit: int = 10,
         result_limit: int = 5,
         rrf_k: int = 60,
+        channel_timeout_seconds: float = 3.0,
     ) -> None:
         if candidate_limit < result_limit or result_limit < 1:
             raise ValueError("candidate_limit must cover result_limit")
         if rrf_k < 1:
             raise ValueError("rrf_k must be positive")
+        if channel_timeout_seconds <= 0:
+            raise ValueError("channel timeout must be positive")
+        self._channel_timeout = channel_timeout_seconds
+        self._embedding_guard = CircuitBreaker("query_embedding")
+        self._search_guard = CircuitBreaker("vector_search")
         self._embeddings = embeddings
         self._vector_store = vector_store
         self._keyword_search = keyword_search
@@ -241,13 +274,19 @@ class HybridRetriever:
 
     async def retrieve(self, query: str) -> RetrievalResult:
         search_limit = self._candidate_limit + (4 if len(_requested_models(query)) > 1 else 0)
-        vector_task = asyncio.create_task(self._vector_search(query))
-        keyword_task = asyncio.create_task(
-            self._keyword_search.search(query, search_limit)
-        )
         vector_result, keyword_result = await asyncio.gather(
-            vector_task, keyword_task, return_exceptions=True
+            self._vector_search(query),
+            asyncio.wait_for(self._keyword_candidates(query, search_limit), self._channel_timeout),
+            return_exceptions=True,
         )
+        for name, outcome in (("vector_store", vector_result), ("keyword_index", keyword_result)):
+            if isinstance(outcome, asyncio.CancelledError):
+                raise outcome
+            if isinstance(outcome, Exception):
+                logger.warning("retrieval branch unavailable", extra={
+                    "component": name, "error_type": type(outcome).__name__,
+                    "timeout_seconds": self._channel_timeout,
+                })
         degraded: list[str] = []
         if isinstance(vector_result, BaseException):
             degraded.append("vector_store")
@@ -284,10 +323,48 @@ class HybridRetriever:
             conflicting_sources=_has_conflicts(reranked),
         )
 
+    async def _keyword_candidates(self, query: str, limit: int) -> Sequence[ScoredChunk]:
+        original = await self._keyword_search.search(query, limit)
+        hint = manual_search_hint(query)
+        if not hint or not original or hint == query:
+            return original
+        # Keep raw lexical scores for the original question. A heading lookup
+        # may rescue a missed chapter, but cannot manufacture high confidence.
+        original_ids = {hit.chunk.chunk_id for hit in original}
+        try:
+            async with asyncio.timeout(min(0.25, self._channel_timeout / 4)):
+                hinted = await self._keyword_search.search(hint, min(limit, 6))
+        except Exception as exc:
+            logger.warning("section lookup skipped", extra={
+                "component": "keyword_hint", "error_type": type(exc).__name__,
+            })
+            return original
+        model = _requested_models(query)[0]
+        extra = [
+            replace(item, score=min(item.score, original[-1].score))
+            for item in hinted
+            if item.chunk.chunk_id not in original_ids and item.chunk.metadata.get("model") == model
+        ][:min(3, limit // 3)]
+        return (*original[:limit - len(extra)], *extra)
+
     async def _vector_search(self, query: str) -> Sequence[ScoredChunk]:
-        query_vector = await self._embeddings.embed_query(query)
-        search_limit = self._candidate_limit + (4 if len(_requested_models(query)) > 1 else 0)
-        return await self._vector_store.search(query_vector, search_limit)
+        deadline = asyncio.get_running_loop().time() + self._channel_timeout
+        guard = self._embedding_guard
+        try:
+            with guard.attempt():
+                async with asyncio.timeout_at(deadline):
+                    query_vector = await self._embeddings.embed_query(query)
+            search_limit = self._candidate_limit + (4 if len(_requested_models(query)) > 1 else 0)
+            guard = self._search_guard
+            with guard.attempt():
+                async with asyncio.timeout_at(deadline):
+                    return await self._vector_store.search(query_vector, search_limit)
+        except Exception as exc:
+            logger.warning(
+                "vector retrieval stage failed",
+                extra={"component": guard.component, "error_type": type(exc).__name__},
+            )
+            raise
 
     async def rerank_candidates(
         self, query: str, hits: Sequence[SearchHit], limit: int
@@ -325,6 +402,8 @@ class MergedRetriever:
         results: list[RetrievalResult] = []
         degraded: list[str] = []
         for name, item in (("primary_retriever", primary), ("local_corpus", secondary)):
+            if isinstance(item, asyncio.CancelledError):
+                raise item
             if isinstance(item, BaseException):
                 degraded.append(name)
             else:
@@ -348,6 +427,7 @@ class MergedRetriever:
             merged,
             limit=self._result_limit,
         )
+        bounded_hits = ensure_section_coverage(query, bounded_hits, merged, self._result_limit)
         return RetrievalResult(
             hits=bounded_hits,
             confidence=max(
@@ -391,6 +471,9 @@ class MultiQueryRetriever:
             *(self._retriever.retrieve(item) for item in plan.queries),
             return_exceptions=True,
         )
+        for outcome in branch_results:
+            if isinstance(outcome, asyncio.CancelledError):
+                raise outcome
         successes = [item for item in branch_results if isinstance(item, RetrievalResult)]
         if not successes:
             raise RetrievalUnavailable("all multi-query retrieval branches failed")
@@ -425,6 +508,7 @@ class MultiQueryRetriever:
             reranker_degraded = ("reranker",)
         reranked = cohere_reranked_hits(plan.original, reranked)
         reranked = ensure_explicit_model_coverage(plan.original, reranked, routed)
+        reranked = ensure_section_coverage(plan.original, reranked, routed, final_limit)
         logger.info(
             "multi-query retrieval timings",
             extra={
@@ -475,6 +559,9 @@ class LowConfidenceRetryRetriever:
             primary.hits[:4],
             confidence=primary.confidence,
         )
+        if primary.conflicting_sources or "vector_store" in primary.degraded_dependencies:
+            # Do not repeat an unavailable provider through a second query plan.
+            return primary
         if primary_assessment.knowledge_boundary_unsupported:
             return primary
         if (
@@ -501,6 +588,9 @@ class LowConfidenceRetryRetriever:
                     dict.fromkeys((*primary.degraded_dependencies, "query_rewrite"))
                 ),
             )
+        if retried.retry_abstained:
+            # No search happened. Even an empty primary must retain its provenance.
+            return primary
         logger.info(
             "low-confidence query rewrite retry completed",
             extra={
@@ -515,6 +605,18 @@ class LowConfidenceRetryRetriever:
             retried.hits[:4],
             confidence=retried.confidence,
         )
+        if retried.intent_topics:
+            # Assess against the user text, never the model rewrite. Do not trade
+            # a usable first result for a more confident but less relevant one.
+            old = _query_evidence_coverage(query, primary.hits[:4])
+            new = _query_evidence_coverage(query, retried.hits[:4])
+            if (
+                not retry_assessment.supported or retried.conflicting_sources
+                or "vector_store" in retried.degraded_dependencies
+                or (primary_assessment.supported and new <= old)
+            ):
+                return primary
+            return retried
         if (
             retry_assessment.supported
             and _query_evidence_coverage(query, retried.hits[:4])
@@ -525,7 +627,7 @@ class LowConfidenceRetryRetriever:
 
 
 def _query_evidence_coverage(query: str, hits: Sequence[SearchHit]) -> float:
-    query_terms = {term for term in tokenize(query) if len(term) > 1}
+    query_terms = {term for term in tokenize(lexical_query(query)) if len(term) > 1}
     if not query_terms or not hits:
         return 0.0
     evidence_terms = {
@@ -605,6 +707,12 @@ def reciprocal_rank_fusion(
     return tuple(hits)
 
 
+def _best_score(first: float | None, second: float | None) -> float | None:
+    if first is None or second is None:
+        return first if first is not None else second
+    return max(first, second)
+
+
 def reciprocal_rank_fusion_hits(
     ranked_lists: Sequence[Sequence[SearchHit]], *, rrf_k: int = 60
 ) -> tuple[SearchHit, ...]:
@@ -614,6 +722,15 @@ def reciprocal_rank_fusion_hits(
             key = f"{hit.chunk.document_id}:{hit.chunk.chunk_id}"
             existing = merged.get(key)
             score = (existing[1] if existing else 0.0) + 1 / (rrf_k + rank)
+            if existing:
+                previous = existing[0]
+                # Preserve each channel's best observation across rewrites.
+                # Last-write-wins made confidence depend on rewrite order.
+                hit = replace(
+                    hit,
+                    vector_score=_best_score(previous.vector_score, hit.vector_score),
+                    keyword_score=_best_score(previous.keyword_score, hit.keyword_score),
+                )
             merged[key] = (hit, score)
     maximum = len(ranked_lists) / (rrf_k + 1)
     output = [

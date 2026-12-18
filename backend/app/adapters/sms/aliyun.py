@@ -84,9 +84,22 @@ class AliyunDypnsapiProvider:
         normalized = normalize_mainland_phone(phone).removeprefix("+86")
         try:
             from alibabacloud_dypnsapi20170525 import models
-            request = models.CheckSmsVerifyCodeRequest(phone_number=normalized, verify_code=code)
+            request = models.CheckSmsVerifyCodeRequest(
+                country_code="86", phone_number=normalized, verify_code=code
+            )
             response = await self._client().check_sms_verify_code_async(request)
             body = getattr(response, "body", response)
-            return str(getattr(body, "code", "")) in {"OK", "200", "Success"}
+            if getattr(body, "code", None) != "OK" or getattr(body, "success", None) is False:
+                raise RuntimeError("Aliyun SMS check request rejected")
+            result = getattr(getattr(body, "model", None), "verify_result", None)
+            if result not in ("PASS", "UNKNOWN"):
+                raise ValueError("Missing SMS verification result")
+            return result == "PASS"
         except Exception as exc:
+            logger.warning(
+                "SMS verification service failed",
+                extra={"component": "sms_check", "error_type": type(exc).__name__},
+            )
+            if isinstance(exc, OSError):
+                raise
             raise RuntimeError("Aliyun SMS check failed") from exc

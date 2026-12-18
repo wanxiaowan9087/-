@@ -12,9 +12,11 @@ from uuid import NAMESPACE_URL, UUID, uuid5
 
 from backend.app.application.cursor import CursorCodec
 from backend.app.application.ports import HealthProbePort, RunExecution, RunExecutorPort
+from backend.app.application.run_telemetry import RunTelemetryPort
 from backend.app.application.streaming import RunCoordinator, encode_sse
 from backend.app.core.context import request_id_var
 from backend.app.core.errors import AppError, conflict, not_found
+from backend.app.core.model_usage import sum_reported_tokens
 from backend.app.core.security import Principal
 from backend.app.domain.records import IdempotencyRecord, StreamEventRecord
 from backend.app.rag.chunking import DocumentChunker
@@ -23,6 +25,7 @@ from backend.app.rag.knowledge_catalog import KnowledgeCatalog
 from backend.app.rag.parsers import SUPPORTED_SUFFIXES, parse_knowledge_payload
 from backend.app.repositories.ports import PlatformRepository, PlatformTransaction
 from backend.app.schemas.common import Envelope, Page, PageInfo
+from backend.app.schemas.model_usage import ModelUsageDashboard
 from backend.app.schemas.resources import (
     CancelRunResult,
     CorrectMemoryRequest,
@@ -96,6 +99,7 @@ class PlatformService:
         redis_probe: HealthProbePort | None = None,
         vector_probe: HealthProbePort | None = None,
         knowledge_indexer: KnowledgeIndexer | None = None,
+        telemetry: RunTelemetryPort | None = None,
     ) -> None:
         self.repository = repository
         self.executor = executor
@@ -110,6 +114,7 @@ class PlatformService:
             executor,
             max_concurrent_runs=max_concurrent_runs,
             max_concurrent_runs_per_user=max_concurrent_runs_per_user,
+            telemetry=telemetry,
         )
 
     @staticmethod
@@ -285,7 +290,7 @@ class PlatformService:
     ) -> tuple[UUID, UUID, bool, AsyncIterator[bytes]]:
         now = datetime.now(UTC)
         canonical = request.model_dump(mode="json")
-        reservation = await self.coordinator.reserve(principal.subject_id)
+        reservation: UUID | None = await self.coordinator.reserve(principal.subject_id)
         try:
             async with self.repository.transaction() as tx:
                 idem, replay = await self._claim(
@@ -378,7 +383,7 @@ class PlatformService:
                         },
                         run_id=run.id,
                     )
-            if replayed:
+            if replayed and reservation is not None:
                 await self.coordinator.release_reservation(reservation)
                 reservation = None
             execution = RunExecution(
@@ -563,6 +568,27 @@ class PlatformService:
             ended_at=run.ended_at,
         )
         return Envelope(data=trace, request_id=request_id_var.get())
+
+    async def get_model_usage_dashboard(self, days: int) -> Envelope[ModelUsageDashboard]:
+        until = datetime.now(UTC)
+        since = until - timedelta(days=days)
+        async with self.repository.transaction() as tx:
+            rows = await tx.summarize_model_usage(since=since, until=until)
+        rows.sort(
+            key=lambda m: (-(m.total_tokens if m.total_tokens is not None else -1), m.model or "")
+        )
+
+        return Envelope(
+            request_id=request_id_var.get(),
+            data=ModelUsageDashboard(
+                days=days, since=since, until=until, models=rows,
+                calls=sum(row.calls for row in rows),
+                incomplete_calls=sum(row.incomplete_calls for row in rows),
+                input_tokens=sum_reported_tokens(row.input_tokens for row in rows),
+                output_tokens=sum_reported_tokens(row.output_tokens for row in rows),
+                total_tokens=sum_reported_tokens(row.total_tokens for row in rows),
+            ),
+        )
 
     async def get_usage_summary(self, principal: Principal) -> Envelope[UsageSummary]:
         async with self.repository.transaction() as tx:

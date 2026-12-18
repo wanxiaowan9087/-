@@ -160,3 +160,32 @@ async def test_v2_section_selectors_survive_chunk_configuration_changes() -> Non
             )
         resolved = _resolve_expected_chunks(case["expected_sources"], chunks)
         assert resolved
+
+
+def test_count_context_claims_counts_alternatives_once_and_requires_exact_version() -> None:
+    from types import SimpleNamespace
+    from evals.run_rag_eval import count_context_claims
+
+    def hit(chunk_id: str, version: str = "v1") -> SimpleNamespace:
+        return SimpleNamespace(chunk=SimpleNamespace(
+            document_id="doc", document_version=version, chunk_id=chunk_id
+        ))
+
+    sources = (
+        SupportingSource("claim-a", "doc", "v1", "a"),
+        SupportingSource("claim-a", "doc", "v1", "b"),
+        SupportingSource("claim-b", "doc", "v1", "c"),
+    )
+    assert count_context_claims((), sources) == (0, 2)
+    assert count_context_claims((hit("a"), hit("b"), hit("c", "v2")), sources) == (1, 2)
+    assert count_context_claims((hit("a"), hit("c")), sources) == (2, 2)
+    assert count_context_claims((hit("a"),), ()) == (0, 0)
+
+
+@pytest.mark.asyncio
+async def test_refusal_diagnostics_partition_all_answerable_refusals() -> None:
+    report = await evaluate()
+    diagnostics = report["answerable_refusal_diagnostics"]
+    assert report["metrics"]["answerable_false_refusal_rate"]["numerator"] == sum(
+        diagnostics.values()
+    )

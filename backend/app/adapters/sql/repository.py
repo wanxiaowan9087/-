@@ -7,14 +7,16 @@ from datetime import datetime, timedelta
 from typing import Any
 from uuid import UUID, uuid4
 
-from sqlalchemy import and_, delete, desc, func, or_, select, update
+from sqlalchemy import and_, case, delete, desc, func, or_, select, update
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, async_sessionmaker
 
 from backend.app.core.errors import AppError, conflict, not_found
+from backend.app.core.model_usage import ModelUsage
+from backend.app.schemas.model_usage import ModelUsageRow
 from backend.app.domain.records import (
-    FeedbackRecord,
     ExternalIdentityMappingRecord,
+    FeedbackRecord,
     IdempotencyRecord,
     MemoryRecord,
     MessageRecord,
@@ -28,11 +30,12 @@ from backend.app.domain.records import (
 )
 
 from .models import (
-    FeedbackModel,
     ExternalIdentityMappingModel,
+    FeedbackModel,
     IdempotencyModel,
     MemoryModel,
     MessageModel,
+    ModelTokenUsageModel,
     ReviewAuditModel,
     ReviewModel,
     RunModel,
@@ -616,6 +619,38 @@ class SqlPlatformTransaction:
         )
         await self.session.flush()
 
+    async def record_model_usage(self, observations: tuple[ModelUsage, ...]) -> None:
+        self.session.add_all([
+            ModelTokenUsageModel(
+                id=o.id, model=o.model, stage=o.stage, occurred_at=o.occurred_at,
+                input_tokens=o.input_tokens, output_tokens=o.output_tokens,
+                total_tokens=o.total_tokens,
+            )
+            for o in observations
+        ])
+
+    async def summarize_model_usage(
+        self, *, since: datetime, until: datetime
+    ) -> list[ModelUsageRow]:
+        table = ModelTokenUsageModel
+        incomplete = or_(
+            table.input_tokens.is_(None), table.output_tokens.is_(None),
+            table.total_tokens.is_(None),
+        )
+        stmt = (
+            select(
+                table.model,
+                func.count().label("calls"),
+                func.sum(case((incomplete, 1), else_=0)).label("incomplete_calls"),
+                func.sum(table.input_tokens).label("input_tokens"),
+                func.sum(table.output_tokens).label("output_tokens"),
+                func.sum(table.total_tokens).label("total_tokens"),
+            )
+            .where(table.occurred_at >= since, table.occurred_at < until)
+            .group_by(table.model)
+        )
+        return [ModelUsageRow.model_validate(dict(row)) for row in (await self.session.execute(stmt)).mappings()]
+
     async def list_events(self, run_id: UUID, after_sequence: int) -> list[StreamEventRecord]:
         rows = (
             await self.session.execute(
@@ -638,6 +673,16 @@ class SqlPlatformTransaction:
             )
         ).scalar_one_or_none()
         return _run(row) if row else None
+
+    async def list_active_runs(self, *, limit: int) -> list[RunRecord]:
+        rows = (await self.session.execute(
+            select(RunModel)
+            .where(RunModel.status.in_({"queued", "running"}))
+            .order_by(RunModel.started_at, RunModel.id)
+            .limit(limit)
+            .with_for_update(skip_locked=True)
+        )).scalars()
+        return [_run(row) for row in rows]
 
     async def update_run(
         self,
@@ -674,8 +719,6 @@ class SqlPlatformTransaction:
             row.steps = steps
         if citations is not None:
             row.citations = citations
-        if product_recommendations is not None:
-            row.product_recommendations = product_recommendations
         if status in {"completed", "cancelled", "failed", "rejected", "needs_review"}:
             row.ended_at = now
         message = await self.session.get(MessageModel, row.assistant_message_id)
@@ -1103,6 +1146,41 @@ class SqlPlatformTransaction:
             row.comment,
             row.created_at,
         )
+
+    async def has_memory_source(self, owner_id: str, message_id: UUID) -> bool:
+        # Include tombstones so historical recovery cannot recreate a deleted fact.
+        source = select(MemoryModel.id).where(
+            MemoryModel.owner_id == owner_id, MemoryModel.source_message_id == message_id
+        )
+        return (await self.session.scalar(source.limit(1))) is not None
+
+    async def list_memory_overrides(
+        self, owner_id: str, *, since: datetime, limit: int
+    ) -> list[tuple[MemoryRecord, str | None]]:
+        # An in-place edit can change the slot inferred from the new text.
+        # Fetch the original assertion only for edited rows, in the same bounded query.
+        statement = (
+            select(MemoryModel, MessageModel.content)
+            .outerjoin(
+                MessageModel,
+                and_(
+                    MemoryModel.corrected_from_version.is_not(None),
+                    MessageModel.id == MemoryModel.source_message_id,
+                    MessageModel.owner_id == owner_id,
+                    MessageModel.role == "user",
+                ),
+            )
+            .where(
+                MemoryModel.owner_id == owner_id,
+                MemoryModel.updated_at >= since,
+                or_(
+                    MemoryModel.status != "active", MemoryModel.corrected_from_version.is_not(None)
+                ),
+            )
+            .order_by(desc(MemoryModel.updated_at), desc(MemoryModel.id))
+            .limit(limit)
+        )
+        return [(_memory(row), original) for row, original in await self.session.execute(statement)]
 
     async def list_memories(
         self,

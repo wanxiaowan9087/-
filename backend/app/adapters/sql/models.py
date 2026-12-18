@@ -24,6 +24,17 @@ class Base(DeclarativeBase):
     pass
 
 
+class ModelTokenUsageModel(Base):
+    __tablename__ = "model_token_usage"
+    id: Mapped[UUID] = mapped_column(primary_key=True)
+    model: Mapped[str | None] = mapped_column(String(128), nullable=True)
+    stage: Mapped[str] = mapped_column(String(24))
+    occurred_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), index=True)
+    input_tokens: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    output_tokens: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    total_tokens: Mapped[int | None] = mapped_column(Integer, nullable=True)
+
+
 class UserModel(Base):
     __tablename__ = "users"
     id: Mapped[UUID] = mapped_column(primary_key=True, default=uuid4)

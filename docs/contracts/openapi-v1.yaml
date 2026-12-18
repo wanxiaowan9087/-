@@ -436,6 +436,56 @@ paths:
           $ref: "#/components/responses/InternalError"
         "503":
           $ref: "#/components/responses/StorageUnavailable"
+  /admin/model-usage:
+    get:
+      tags:
+      - Administration
+      summary: Model Usage Dashboard
+      operationId: model_usage_dashboard_api_v1_admin_model_usage_get
+      security:
+      - bearerAuth: []
+      parameters:
+      - name: days
+        in: query
+        required: false
+        schema:
+          type: integer
+          maximum: 90
+          minimum: 1
+          default: 7
+          title: Days
+      responses:
+        "200":
+          description: Successful Response
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Envelope_ModelUsageDashboard_'
+        "401":
+          description: 缺少或无效身份
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorEnvelope'
+        "403":
+          description: 角色或对象级权限不足
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorEnvelope'
+        "422":
+          description: 请求结构校验失败
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorEnvelope'
+        "500":
+          description: 内部错误
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorEnvelope'
+
   /admin/external-identity-mappings:
     put:
       tags: [Administration]
@@ -1221,6 +1271,122 @@ components:
           schema:
             $ref: "#/components/schemas/ErrorEnvelope"
   schemas:
+    Envelope_ModelUsageDashboard_:
+      properties:
+        code:
+          type: string
+          const: OK
+          title: Code
+          default: OK
+        message:
+          type: string
+          const: success
+          title: Message
+          default: success
+        data:
+          $ref: '#/components/schemas/ModelUsageDashboard'
+        request_id:
+          type: string
+          maxLength: 128
+          minLength: 8
+          pattern: ^[A-Za-z0-9_-]+$
+          title: Request Id
+      additionalProperties: false
+      type: object
+      required:
+      - data
+      - request_id
+      title: Envelope[ModelUsageDashboard]
+    ModelUsageDashboard:
+      properties:
+        days:
+          type: integer
+          title: Days
+        since:
+          type: string
+          format: date-time
+          title: Since
+        until:
+          type: string
+          format: date-time
+          title: Until
+        calls:
+          type: integer
+          title: Calls
+        incomplete_calls:
+          type: integer
+          title: Incomplete Calls
+        input_tokens:
+          anyOf:
+          - type: integer
+          - type: 'null'
+          title: Input Tokens
+        output_tokens:
+          anyOf:
+          - type: integer
+          - type: 'null'
+          title: Output Tokens
+        total_tokens:
+          anyOf:
+          - type: integer
+          - type: 'null'
+          title: Total Tokens
+        models:
+          items:
+            $ref: '#/components/schemas/ModelUsageRow'
+          type: array
+          title: Models
+      additionalProperties: false
+      type: object
+      required:
+      - days
+      - since
+      - until
+      - calls
+      - incomplete_calls
+      - input_tokens
+      - output_tokens
+      - total_tokens
+      - models
+      title: ModelUsageDashboard
+    ModelUsageRow:
+      properties:
+        model:
+          anyOf:
+          - type: string
+          - type: 'null'
+          title: Model
+        calls:
+          type: integer
+          title: Calls
+        incomplete_calls:
+          type: integer
+          title: Incomplete Calls
+        input_tokens:
+          anyOf:
+          - type: integer
+          - type: 'null'
+          title: Input Tokens
+        output_tokens:
+          anyOf:
+          - type: integer
+          - type: 'null'
+          title: Output Tokens
+        total_tokens:
+          anyOf:
+          - type: integer
+          - type: 'null'
+          title: Total Tokens
+      additionalProperties: false
+      type: object
+      required:
+      - model
+      - calls
+      - incomplete_calls
+      - input_tokens
+      - output_tokens
+      - total_tokens
+      title: ModelUsageRow
     Uuid:
       type: string
       format: uuid

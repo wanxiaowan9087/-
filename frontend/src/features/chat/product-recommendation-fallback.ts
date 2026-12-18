@@ -1,4 +1,4 @@
-import { recommendationProducts } from './product-catalog'
+import { products, recommendationProducts } from './product-catalog'
 import type { ProductRecommendationView } from '../../stores/chat'
 
 export interface ProductPresentation {
@@ -68,4 +68,20 @@ export function mergeProductRecommendations(
     })
   }
   return merged
+}
+
+
+// A direct answer card is presentation, not a recommendation. Reject an
+// incidental reference in a follow-up question and keep comparison turns separate.
+export function directAnswerProduct(question: string, answer: string) {
+  if (/(?:对比|比较|区别|推荐|选哪|和哪|还是|换一款|其他)/.test(question)) return
+  const candidates = products.filter(({ id }) =>
+    new RegExp('(?<![a-z0-9])' + id.replace('-', '[\\s_-]*') + '(?![a-z0-9-])', 'i').test(question),
+  )
+  if (candidates.length !== 1) return
+  const [product] = candidates
+  const opening = new RegExp('^[\\s>*#]*' + product.id.replace('-', '[\\s_-]*') + '(?![a-z0-9-])', 'i')
+  const firstSentence = answer.trim().split(/[。！？?!\n]/, 1)[0]
+  if (!opening.test(firstSentence) || !/(?:是|采用|支持|适合|主要|属于|配备|可以|能|不)/.test(firstSentence)) return
+  return product
 }

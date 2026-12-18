@@ -3,7 +3,12 @@ from __future__ import annotations
 from datetime import datetime
 from uuid import UUID, uuid4
 
-from backend.app.adapters.sql.models import AccessTokenModel, AgreementVersionModel, UserAgreementConsentModel, UserModel
+from backend.app.adapters.sql.models import (
+    AccessTokenModel,
+    AgreementVersionModel,
+    UserAgreementConsentModel,
+    UserModel,
+)
 from backend.app.application.identity import IdentityStore, IdentityUser
 from backend.app.core.errors import conflict
 from sqlalchemy import select

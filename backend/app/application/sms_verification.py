@@ -1,12 +1,14 @@
 from __future__ import annotations
 
 import hashlib
+from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from enum import StrEnum
 from typing import Protocol
 
 from backend.app.application.phone_crypto import normalize_mainland_phone
+from backend.app.application.ports import RedisCommands
 from backend.app.core.errors import AppError
 
 
@@ -38,7 +40,7 @@ class SmsVerificationAttemptLimits:
 class InMemoryRateLimiter:
     """Deterministic fallback for development; production should inject Redis."""
 
-    def __init__(self, limits: SmsLimits = SmsLimits(), clock=None) -> None:
+    def __init__(self, limits: SmsLimits = SmsLimits(), clock: Callable[[], datetime] | None = None) -> None:
         self.limits = limits
         self.clock = clock or (lambda: datetime.now(UTC))
         self._sent: dict[str, list[datetime]] = {}
@@ -79,7 +81,7 @@ class RedisRateLimiter:
     return 1
     """
 
-    def __init__(self, client, limits: SmsLimits = SmsLimits()) -> None:
+    def __init__(self, client: RedisCommands, limits: SmsLimits = SmsLimits()) -> None:
         self.client = client
         self.limits = limits
 
@@ -108,7 +110,7 @@ class InMemoryVerificationAttemptLimiter:
     def __init__(
         self,
         limits: SmsVerificationAttemptLimits = SmsVerificationAttemptLimits(),
-        clock=None,
+        clock: Callable[[], datetime] | None = None,
     ) -> None:
         self.limits = limits
         self.clock = clock or (lambda: datetime.now(UTC))
@@ -173,7 +175,7 @@ class RedisVerificationAttemptLimiter:
 
     def __init__(
         self,
-        client,
+        client: RedisCommands,
         limits: SmsVerificationAttemptLimits = SmsVerificationAttemptLimits(),
     ) -> None:
         self.client = client
@@ -226,7 +228,12 @@ class RedisVerificationAttemptLimiter:
 
 
 class SmsVerificationService:
-    def __init__(self, provider: SmsProvider, limiter=None, attempt_limiter=None) -> None:
+    def __init__(
+        self,
+        provider: SmsProvider,
+        limiter: InMemoryRateLimiter | RedisRateLimiter | None = None,
+        attempt_limiter: InMemoryVerificationAttemptLimiter | RedisVerificationAttemptLimiter | None = None,
+    ) -> None:
         self.provider = provider
         self.limiter = limiter or InMemoryRateLimiter()
         self.attempt_limiter = attempt_limiter or InMemoryVerificationAttemptLimiter()

@@ -51,8 +51,6 @@ def _normalize(value: str) -> str:
 
 
 _COLLOQUIAL_REPLACEMENTS = (
-    ("湿哒哒", "潮湿"),
-    ("湿漉漉", "潮湿"),
     ("老是", "持续"),
     ("机子", "机器人"),
     ("咋办", "怎么办"),
@@ -64,23 +62,48 @@ _COLLOQUIAL_REPLACEMENTS = (
     ("能不能", "是否可以"),
     ("咋", "怎么"),
     ("弄", "处理"),
+    ("猫毛多", "宠物家庭毛发"),
+    ("地毯多", "地毯清洁"),
+    ("别翻车", "首次使用准备"),
+    ("看花眼", "型号对比"),
+    ("水印", "拖地水量"),
+)
+
+
+_MANUAL_TERMS = (
+    ("湿哒哒", "潮湿"),
+    ("湿漉漉", "潮湿"),
     # Narrow spoken-to-manual vocabulary mappings.  Keep these as direct
     # substitutions so the original query remains an independent retrieval
     # branch and the canonical branch does not dilute its intent.
+    ("充电桩", "充电座"),
+    ("充电底座", "充电座"),
     ("回不去", "无法回充"),
+    ("滤芯", "滤网"),
+    ("装回去", "装回"),
+    ("塞回去", "装回"),
+    ("画地图", "建图"),
+    ("洗完", "清洗后"),
+    ("渗水", "漏水"),
+    ("水迹", "水痕"),
+    ("臭烘烘", "异味"),
+    ("无线网络", "WiFi"),
+    ("牌子", "品牌"),
     ("回不来", "无法回充"),
     ("找不着充电座", "找不到充电座"),
     ("刷子全是头发", "主刷毛发缠绕"),
     ("刷子都是头发", "主刷毛发缠绕"),
-    ("猫毛多", "宠物家庭毛发"),
-    ("地毯多", "地毯清洁"),
     ("第一趟", "首次使用"),
-    ("别翻车", "首次使用准备"),
-    ("看花眼", "型号对比"),
     ("电池烫", "电池发热"),
-    ("水印", "拖地水量"),
     ("好久不用", "长期不用"),
 )
+
+
+def manual_vocabulary(value: str) -> str:
+    """Only direct substitutions, without recommendation or profile hints."""
+    for source, target in _MANUAL_TERMS:
+        value = value.replace(source, target)
+    return value
 
 
 def _canonicalize(value: str) -> str:
@@ -88,25 +111,27 @@ def _canonicalize(value: str) -> str:
     canonical = value
     for source, target in _COLLOQUIAL_REPLACEMENTS:
         canonical = canonical.replace(source, target)
+    canonical = manual_vocabulary(canonical)
     chinese_area = {
         "二十": "20", "三十": "30", "四十": "40", "五十": "50",
         "六十": "60", "七十": "70", "八十": "80", "九十": "90",
     }
     for source, target in chinese_area.items():
         canonical = re.sub(
-            rf"{source}\s*(?:来|多)?\s*(?:平|平米|平方米)",
+            rf"{source}\s*(?:来|多)?\s*(?:平方米|平米|平)",
             f"{target} 平方米",
             canonical,
         )
     # Extract explicit constraints from natural Chinese phrasing.  These are
     # lexical hints for hybrid retrieval, not an intent/model decision.
-    if re.search(r"\d+(?:\.\d+)?\s*(?:平米|平方米|㎡|平)", canonical):
-        canonical = re.sub(
-            r"(\d+(?:\.\d+)?)\s*(?:平米|平方米|㎡|平)",
-            r"小户型 \1 平方米",
-            canonical,
-            count=1,
-        )
+    def area_hint(match: re.Match[str]) -> str:
+        area = float(match[1])
+        label = "小户型 " if area <= 60 else "大户型 " if area >= 120 else ""
+        return f"{label}{match[1]} 平方米"
+
+    canonical = re.sub(
+        r"(\d+(?:\.\d+)?)\s*(?:平方米|平米|㎡|平(?!方))", area_hint, canonical, count=1
+    )
     if any(marker in canonical for marker in ("小家", "小房子", "房子不大", "房间不大")):
         canonical = canonical.replace("小家", "小户型").replace("小房子", "小户型")
         canonical = canonical.replace("房子不大", "小户型").replace("房间不大", "小户型")

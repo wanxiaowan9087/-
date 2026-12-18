@@ -115,6 +115,7 @@ class AgentRequest:
     report_tool_executions: Sequence[ToolExecution] = ()
     user_requested_human: bool = False
     catalog_products: Sequence[CatalogProduct] = ()
+    catalog_checked: bool = False  # A successful lookup may have zero affordable rows.
 
     def __post_init__(self) -> None:
         if not self.request_id.strip():
@@ -168,6 +169,7 @@ class ToolExecution:
     arguments_preview: Mapping[str, Any] | None
     error_code: ErrorCode | None = None
     internal_content: Any = None
+    finished_at: datetime | None = None
 
 
 @dataclass(frozen=True)
@@ -209,6 +211,9 @@ class AgentModelRequest:
     long_term_facts: Sequence[LongTermFact]
     report_scope: ReportScope | None
     report_context: str | None = None
+    # Internal generation scope; the original user message remains unchanged.
+    resolved_user_text: str | None = None
+    intent_topics: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)

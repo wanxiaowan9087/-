@@ -23,7 +23,10 @@ _COLLECTION_MARKERS = (
 )
 
 _MODEL_ALIASES: tuple[tuple[str, tuple[str, ...]], ...] = (
-    ("X9-EDGE", ("x9-edge", "x9 edge", "曜石 edge", "曜石edge")),
+    ("S8-ECHO", ("s8-echo", "s8 echo", "s8 回声")),
+    ("X9-COMB", ("x9-comb", "x9 comb", "x9 梳影")),
+    ("M6-SPOT", ("m6-spot", "m6 spot", "m6 方糖")),
+    ("X9-EDGE", ("x9-edge", "x9 edge", "曜石 edge", "曜石edge", "曜石边角版")),
     ("S8-LUNA", ("s8-luna", "s8 luna", "皓月")),
     ("S8-AIR", ("s8-air", "s8 air", "轻羽")),
     ("X9-OBSIDIAN", ("x9-obsidian", "x9 obsidian", "曜石")),
@@ -103,13 +106,21 @@ _QUERY_ROUTES: tuple[tuple[tuple[str, ...], frozenset[RetrievalCategory]], ...] 
     ),
 )
 
+FEATURE_CONFIRMATION_PATTERN = (
+    r"(?:已确认|确认了|明确列出).{0,30}(?:功能|能力)|"
+    r"(?:功能|能力).{0,10}(?:已确认|确认过|明确列出)"
+)
+
 _QUERY_SECTION_MARKERS: tuple[tuple[tuple[str, ...], tuple[str, ...]], ...] = (
     (
         ("适合", "场景", "家庭", "定位", "擅长", "面积", "地毯", "宠物"),
         ("型号定位", "配置原则", "推荐决策"),
     ),
-    (("功能", "特点", "配置", "具备"), ("型号定位", "组件与功能", "功能")),
-    (("电池", "充电", "电量", "续航", "长期不用", "充电异常"), ("电池与充电", "充电")),
+    (("功能", "特点", "配置", "具备", "能力"), ("组件与功能", "型号定位", "功能")),
+    (
+        ("电池", "充电", "电量", "续航", "长期不用", "充电异常", "回充", "耗电"),
+        ("电池与充电", "电池、基站", "充电"),
+    ),
     (
         ("保养", "维护", "清理", "清洗", "日常", "耗材"),
         ("维护建议", "通用维护节奏", "常见问题", "保养"),
@@ -118,16 +129,55 @@ _QUERY_SECTION_MARKERS: tuple[tuple[tuple[str, ...], tuple[str, ...]], ...] = (
         ("安全", "风险", "注意", "发热", "漏水", "停用", "禁止"),
         ("安全使用", "安全", "必须立即停用", "常见问题"),
     ),
-    (("故障", "报错", "异常", "无法", "怎么办"), ("常见问题", "故障", "排除")),
+    (
+        (
+            "故障", "报错", "异常", "无法", "怎么办", "怎么处理", "缠绕", "渗水", "湿哒哒",
+            "没反应", "失灵", "漏扫", "不转", "异响", "充不上",
+        ),
+        ("常见问题", "故障", "排除"),
+    ),
     (
         ("首次", "第一次", "建图", "设置", "安装", "初始化"),
-        ("首次", "推荐使用方式", "设置", "安装前检查", "建图流程"),
+        ("首次", "推荐使用方式", "设置", "安装前检查", "建图流程", "安装与建图"),
     ),
     (
         ("排查", "停用", "停止", "工单", "诊断"),
         ("通用决策路径", "标准排查表", "关闭工单条件", "必须立即停用"),
     ),
 )
+
+
+_GUIDE_TOPICS = (
+    (r"术语|什么意思|含义|缩写|定义", ("术语",)),
+    (r"原理|怎么知道|如何识别|怎么定位", ("工作原理", "技术解析")),
+    (r"牌子|品牌", ("品牌",)),
+    (r"更换|换新|滤芯|耗材", ("耗材", "更换")),
+    (r"首次|新机|第一次|建图|画地图", ("安装", "建图")),
+    (r"排查|排故|故障|无法|不工作|不转", ("故障", "诊断")),
+    (r"长期不用|好久不用|保养|维护|缠绕|头发", ("维护", "保养")),
+    (r"发烫|焦味|冒烟|异味|安全|过热", ("安全",)),
+    (r"怎么选|选购|选择|买哪|购买|挑选", ("选购", "对照表")),
+)
+
+
+def guide_topics(query: str) -> tuple[str, ...]:
+    return tuple(
+        term for pattern, topics in _GUIDE_TOPICS if re.search(pattern, query) for term in topics
+    )
+
+
+def manual_search_hint(query: str) -> str | None:
+    """A short lexical-only query to recover sections buried under shared terminology."""
+    models = _requested_models(query)
+    if len(models) != 1 or is_collection_query(query):
+        return None
+    sections = [
+        group[0] for markers, group in _QUERY_SECTION_MARKERS
+        if any(marker in query for marker in markers)
+    ]
+    if not sections:
+        return None
+    return " ".join((models[0], *sections[:3]))
 
 
 def _query_categories(query: str) -> frozenset[RetrievalCategory]:
@@ -328,6 +378,7 @@ def select_context_hits(
     *,
     ordinary_limit: int = 4,
     collection_limit: int = 8,
+    section_groups: Sequence[tuple[str, ...]] = (),
 ) -> tuple[SearchHit, ...]:
     """Apply a bounded evidence budget without truncating collection results.
 
@@ -367,9 +418,16 @@ def select_context_hits(
     # consume the bounded context before the second model is represented.
     if len(requested_models) > 1:
         for model in requested_models:
+            if len(selected) >= limit:
+                break
+            matching_model = tuple(hit for hit in candidates if _hit_model(hit) == model)
+            # Directory rows often carry the same SKU as the actual manual.
+            # Give each product one primary source before adding catalog cross-links.
             representative = next(
-                (hit for hit in candidates if _hit_model(hit) == model),
-                None,
+                (hit for hit in matching_model
+                 if "使用说明" in str(hit.chunk.metadata.get("heading", ""))
+                 and "目录" not in str(hit.chunk.metadata.get("heading", ""))),
+                matching_model[0] if matching_model else None,
             )
             if representative is None:
                 continue
@@ -377,7 +435,28 @@ def select_context_hits(
             product_id = str(representative.chunk.metadata.get("product_id", "")).strip()
             counts[product_id or representative.chunk.document_id] += 1
 
+    # For compound questions reserve evidence from different sections of the
+    # same model before relevance-only filling. Never exceed the existing cap.
+    if requested_model and section_groups:
+        for sections in section_groups:
+            if len(selected) >= limit:
+                break
+            for hit in candidates:
+                if _hit_model(hit) != requested_model:
+                    continue
+                heading = str(hit.chunk.metadata.get("heading") or hit.chunk.location.section or "")
+                if not any(section in heading for section in sections):
+                    continue
+                group = (
+                    str(hit.chunk.metadata.get("product_id", "")).strip() or hit.chunk.document_id
+                )
+                if hit not in selected and counts[group] < per_group_limit:
+                    selected.append(hit)
+                    counts[group] += 1
+                break
     for hit in candidates:
+        if len(selected) >= limit:
+            break
         if hit in selected:
             continue
         product_id = str(hit.chunk.metadata.get("product_id", "")).strip()
@@ -388,7 +467,55 @@ def select_context_hits(
         counts[group] += 1
         if len(selected) >= limit:
             break
+    # A high-scoring generic guide may otherwise evict the only matching
+    # manual after retrieval. Keep the best model hit within the same limit.
+    if requested_model and selected and not any(
+        _hit_model(hit) == requested_model for hit in selected
+    ):
+        matching_hit = next(
+            (hit for hit in candidates if _hit_model(hit) == requested_model), None
+        )
+        if matching_hit is not None:
+            selected[-1] = matching_hit
     return tuple(selected)
+
+
+def ensure_section_coverage(
+    query: str, ranked: Sequence[SearchHit], candidates: Sequence[SearchHit], limit: int
+) -> tuple[SearchHit, ...]:
+    """Retain one matching manual section per need across both ranking cuts."""
+    model = _requested_model(query)
+    groups = [
+        sections for markers, sections in _QUERY_SECTION_MARKERS
+        if any(marker in query for marker in markers)
+    ]
+    if len(_requested_models(query)) != 1 or len(groups) < 2 or is_collection_query(query):
+        return tuple(ranked)
+    pool = (*ranked, *candidates)
+    reserved: list[SearchHit] = []
+    for sections in groups:
+        match = next((
+            hit for section in sections for hit in pool
+            if _hit_model(hit) == model and section in str(hit.chunk.metadata.get("heading", ""))
+        ), None)
+        if match and match not in reserved:
+            reserved.append(match)
+    # Preserve provider order for already represented sections. Replace only
+    # trailing duplicates, so coverage repair cannot inflate the top score.
+    keep = {hit.chunk.chunk_id for hit in reserved}
+    output = list(ranked[:limit])
+    for hit in reserved:
+        if any(existing.chunk.chunk_id == hit.chunk.chunk_id for existing in output):
+            continue
+        if len(output) == limit:
+            slot = next(
+                (i for i in reversed(range(limit)) if output[i].chunk.chunk_id not in keep), None
+            )
+            if slot is None:
+                break
+            output.pop(slot)
+        output.append(hit)
+    return tuple(output)
 
 
 def ensure_explicit_model_coverage(
@@ -449,33 +576,27 @@ def _requested_model(query: str) -> str | None:
     return models[0] if models else None
 
 
+# Consume the longest alias at each position, not across the whole question.
+# In “曜石 Edge 和曜石”, the second “曜石” is a separate, valid model.
+_ALIAS_TO_MODEL = {
+    re.sub(r"[\s_-]+", "", alias).casefold(): model
+    for model, aliases in _MODEL_ALIASES
+    for alias in aliases
+}
+_MODEL_PATTERN = re.compile(
+    "|".join(re.escape(key) for key in sorted(_ALIAS_TO_MODEL, key=len, reverse=True))
+)
+
+
+def exact_model(label: str) -> str | None:
+    """Resolve one complete catalog alias without matching part of a different SKU."""
+    return _ALIAS_TO_MODEL.get(re.sub(r"[\s_-]+", "", label).casefold())
+
+
 def _requested_models(query: str) -> tuple[str, ...]:
-    compact = re.sub(r"\s+", "", query).casefold()
-    matches: list[tuple[int, str, str]] = []
-    for model, aliases in _MODEL_ALIASES:
-        for alias in aliases:
-            normalized_alias = re.sub(r"\s+", "", alias).casefold()
-            if normalized_alias in compact:
-                matches.append((len(normalized_alias), model, normalized_alias))
-    found: list[str] = []
-    accepted_aliases: list[tuple[str, str]] = []
-    for _, model, alias in sorted(matches, key=lambda item: -item[0]):
-        # Prefer a more specific alias.  For example, “曜石 Edge” must not
-        # also activate the shorter plain “曜石” alias for X9-OBSIDIAN.
-        if model == "X9-OBSIDIAN" and any(
-            marker in compact for marker in ("x9edge", "曜石edge", "边角")
-        ):
-            continue
-        if any(
-            model != selected_model
-            and alias in accepted_alias
-            for selected_model, accepted_alias in accepted_aliases
-        ):
-            continue
-        if model not in found:
-            found.append(model)
-            accepted_aliases.append((model, alias))
-    return tuple(found)
+    compact = re.sub(r"[\s_-]+", "", query).casefold()
+    aliases = sorted(_MODEL_PATTERN.findall(compact), key=len, reverse=True)
+    return tuple(dict.fromkeys(_ALIAS_TO_MODEL[alias] for alias in aliases))
 
 
 def _hit_model(hit: SearchHit) -> str | None:
@@ -489,10 +610,8 @@ def _hit_model(hit: SearchHit) -> str | None:
             hit.chunk.location.section or "",
         )
     ).casefold()
-    for model, aliases in _MODEL_ALIASES:
-        if any(alias in identity for alias in aliases):
-            return model
-    return None
+    models = _requested_models(identity)
+    return models[0] if len(models) == 1 else None
 
 
 def _context_relevance(query: str, hit: SearchHit) -> float:

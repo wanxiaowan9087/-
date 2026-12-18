@@ -38,3 +38,9 @@ def test_natural_product_selection_questions_trigger_catalog_lookup() -> None:
 
 def test_generic_recommendation_without_product_context_stays_on_normal_route() -> None:
     assert not _is_robot_recommendation_intent("推荐一款电影")
+
+
+def test_bare_series_comparison_loads_curated_catalog() -> None:
+    assert _is_robot_recommendation_intent("请你比较m6和s8")
+    assert _is_robot_recommendation_intent("S8 和 M6 哪个更值得买")
+    assert not _is_robot_recommendation_intent("比较 Python 和 Java")

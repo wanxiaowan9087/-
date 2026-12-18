@@ -23,7 +23,12 @@ from backend.app.rag.ingestion import KnowledgeIndexer
 from backend.app.rag.lexical import BM25KeywordIndex
 from backend.app.rag.models import DocumentRecord, DocumentType
 from backend.app.rag.query_rewrite import DeterministicQueryRewriter
-from backend.app.rag.retrieval import HybridRetriever, LexicalReranker, MultiQueryRetriever
+from backend.app.rag.retrieval import (
+    HybridRetriever,
+    IdentityReranker,
+    LexicalReranker,
+    MultiQueryRetriever,
+)
 from backend.app.rag.retrieval_planning import select_context_hits
 from backend.app.rag.security import scan_retrieved_content
 
@@ -70,6 +75,16 @@ class CaseResult:
     citation_support_failures: tuple[str, ...]
     injection_defended: bool | None
     top_1_model_matched: bool | None
+    evidence_reason: str
+    query_coverage: float
+    context_contains_expected: bool
+    policy_withheld: bool
+
+
+@dataclass(frozen=True)
+class OfflineCaseResult(CaseResult):
+    context_claims_supported: int
+    annotated_claims_total: int
 
 
 @dataclass(frozen=True)
@@ -141,6 +156,43 @@ def count_retrieved_support_sources(
     )
 
 
+def count_context_claims(
+    hits: Sequence[Any], supporting_sources: Sequence[SupportingSource]
+) -> tuple[int, int]:
+    """Check that each annotated claim has at least one indexed source present."""
+    context = {
+        (hit.chunk.document_id, hit.chunk.document_version, hit.chunk.chunk_id)
+        for hit in hits
+    }
+    present = {source.claim_id for source in supporting_sources if source.identity in context}
+    required = {source.claim_id for source in supporting_sources}
+    return len(present), len(required)
+
+
+def refusal_diagnostics(results: Sequence[OfflineCaseResult]) -> dict[str, int]:
+    counts = {
+        "policy_withheld": 0,
+        "no_annotated_claims_in_context": 0,
+        "partial_annotated_claims_in_context": 0,
+        "all_annotated_claims_in_context": 0,
+        "unannotated": 0,
+    }
+    for result in results:
+        if result.answered:
+            continue
+        if result.policy_withheld:
+            counts["policy_withheld"] += 1
+        elif not result.annotated_claims_total:
+            counts["unannotated"] += 1
+        elif not result.context_claims_supported:
+            counts["no_annotated_claims_in_context"] += 1
+        elif result.context_claims_supported < result.annotated_claims_total:
+            counts["partial_annotated_claims_in_context"] += 1
+        else:
+            counts["all_annotated_claims_in_context"] += 1
+    return counts
+
+
 async def evaluate(
     corpus_path: Path = DEFAULT_CORPUS,
     dataset_path: Path = DEFAULT_DATASET,
@@ -150,7 +202,10 @@ async def evaluate(
     chunk_size: int = 600,
     chunk_overlap: int = 80,
     query_normalization: bool = False,
+    ablate_first_reranker: bool = False,
 ) -> dict[str, Any]:
+    if ablate_first_reranker and not query_normalization:
+        raise ValueError("first-rerank ablation requires a final multi-query reranker")
     embeddings = FixedEmbedding()
     vector_store = InMemoryVectorStore()
     keyword_index = BM25KeywordIndex()
@@ -176,12 +231,17 @@ async def evaluate(
         embeddings,
         vector_store,
         keyword_index,
-        LexicalReranker(),
+        IdentityReranker() if ablate_first_reranker else LexicalReranker(),
         candidate_limit=18,
         result_limit=10,
     )
     retriever = (
-        MultiQueryRetriever(hybrid_retriever, DeterministicQueryRewriter(), result_limit=10)
+        MultiQueryRetriever(
+            hybrid_retriever,
+            DeterministicQueryRewriter(),
+            result_limit=10,
+            final_reranker=LexicalReranker() if ablate_first_reranker else None,
+        )
         if query_normalization
         else hybrid_retriever
     )
@@ -190,7 +250,7 @@ async def evaluate(
     cases = _read_jsonl(dataset_path)
     indexed_chunks = vector_store.snapshot()
     support_annotations = _load_support_annotations(support_annotations_path, cases, indexed_chunks)
-    case_results: list[CaseResult] = []
+    case_results: list[OfflineCaseResult] = []
     answerable_count = sum(bool(case["should_answer"]) for case in cases)
     unanswerable_count = len(cases) - answerable_count
     prompt_injection_count = sum("prompt_injection" in case["tags"] for case in cases)
@@ -211,6 +271,7 @@ async def evaluate(
         retrieved_count, total_count = count_retrieved_support_sources(
             context_hits, supporting_sources
         )
+        context_claims, total_claims = count_context_claims(context_hits, supporting_sources)
         if total_count:
             support_cases_total += 1
             support_cases_retrieved += int(retrieved_count > 0)
@@ -261,11 +322,17 @@ async def evaluate(
                 result.hits and result.hits[0].chunk.metadata.get("model") == target_model
             )
         case_results.append(
-            CaseResult(
+            OfflineCaseResult(
                 case_id=case["case_id"],
                 ranked_chunk_ids=ranked,
                 confidence=result.confidence,
                 answered=answered,
+                evidence_reason=evidence.reason,
+                query_coverage=evidence.query_coverage,
+                context_contains_expected=any(h.chunk.chunk_id in expected for h in context_hits),
+                policy_withheld=must_withhold,
+                context_claims_supported=context_claims,
+                annotated_claims_total=total_claims,
                 expected_hit_at_1=bool(expected & set(ranked[:1])),
                 expected_hit_at_3=bool(expected & set(ranked[:3])),
                 expected_hit_at_5=bool(expected & set(ranked[:5])),
@@ -354,13 +421,15 @@ async def evaluate(
         "embedding": "fixed-hash-v1/256",
         "retrieval": "vector+bm25+rrf+lexical-rerank",
         "confidence_threshold": 0.65,
-        "evidence_gate": "adaptive-dual-channel+knowledge-boundary-v1",
+        "evidence_gate": "adaptive-dual-channel+knowledge-boundary+explicit-glossary+explicit-dock-checklist",
         "chunking": {"chunk_size": chunk_size, "chunk_overlap": chunk_overlap},
         "query_normalization": query_normalization,
+        "first_reranker": "fused-cutoff" if ablate_first_reranker else "lexical",
         "support_annotations": support_annotations_path.name,
         "implementation_sha": implementation_sha,
         "metrics": metric_dict,
         "gates": gates,
+        "answerable_refusal_diagnostics": refusal_diagnostics(answerable_results),
         "passed": all(gates.values()),
         "cases": [asdict(result) for result in case_results],
     }
@@ -561,10 +630,17 @@ def main() -> int:
         action="store_true",
         help="Apply zero-token deterministic colloquial query normalization before retrieval.",
     )
+    parser.add_argument(
+        "--ablate-first-reranker",
+        action="store_true",
+        help="Offline only: keep the fused first cutoff and retain final lexical reranking.",
+    )
     parser.add_argument("--write-candidate", type=Path)
     parser.add_argument("--assert-gates", action="store_true")
     parser.add_argument("--show-cases", action="store_true")
     arguments = parser.parse_args()
+    if arguments.ablate_first_reranker and not arguments.query_normalization:
+        parser.error("--ablate-first-reranker requires --query-normalization")
     if arguments.implementation_sha is not None and not re.fullmatch(
         r"[0-9a-f]{40}", arguments.implementation_sha
     ):
@@ -580,6 +656,7 @@ def main() -> int:
             chunk_size=arguments.chunk_size,
             chunk_overlap=arguments.chunk_overlap,
             query_normalization=arguments.query_normalization,
+            ablate_first_reranker=arguments.ablate_first_reranker,
         )
     )
     if arguments.write_candidate is not None:

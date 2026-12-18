@@ -128,6 +128,15 @@ def build_customer_tool_registry(
     """Return only deterministic, privacy-safe tools for the live agent."""
     context_provider = provider or EmptyUserContextProvider()
     summary_provider = usage_summary_provider or _EmptyUsageSummaryProvider()
+    async def profile(arguments: SupportScopeInput) -> ToolResult:
+        return await get_current_user_profile(context_provider)
+
+    async def habits(arguments: SupportScopeInput) -> ToolResult:
+        return await summarize_user_habits(context_provider)
+
+    async def usage(arguments: SupportScopeInput) -> ToolResult:
+        return await get_user_usage_summary(summary_provider)
+
     return ToolRegistry(
         (
             ToolDefinition(
@@ -146,7 +155,7 @@ def build_customer_tool_registry(
                 name="get_current_user_profile",
                 purpose="读取当前已认证用户的会话摘要和已确认个人事实，不得读取其他用户数据。",
                 input_type=SupportScopeInput,
-                handler=lambda _arguments: get_current_user_profile(context_provider),
+                handler=profile,
                 timeout_seconds=2.0,
                 critical=False,
             ),
@@ -154,7 +163,7 @@ def build_customer_tool_registry(
                 name="summarize_user_habits",
                 purpose="根据当前已认证用户的长期记忆和会话摘要总结使用习惯。",
                 input_type=SupportScopeInput,
-                handler=lambda _arguments: summarize_user_habits(context_provider),
+                handler=habits,
                 timeout_seconds=2.0,
                 critical=False,
             ),
@@ -165,7 +174,7 @@ def build_customer_tool_registry(
                     "没有记录时明确返回空状态。"
                 ),
                 input_type=SupportScopeInput,
-                handler=lambda _arguments: get_user_usage_summary(summary_provider),
+                handler=usage,
                 timeout_seconds=2.0,
                 critical=False,
             ),

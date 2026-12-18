@@ -10,9 +10,10 @@ const props = defineProps<{
   productName: string
   accent: string
   fallbackImage: string
+  view?: '3d' | 'top' | 'bottom'
 }>()
 
-const emit = defineEmits<{ ready: []; fallback: [active: boolean] }>()
+const emit = defineEmits<{ home: []; ready: []; fallback: [active: boolean] }>()
 const canvasHost = ref<HTMLDivElement | null>(null)
 const stage = ref<HTMLElement | null>(null)
 const loading = ref(true)
@@ -88,7 +89,7 @@ function frameModel(model: THREE.Object3D) {
   const bounds = new THREE.Box3().setFromObject(model)
   const size = bounds.getSize(new THREE.Vector3())
   const center = bounds.getCenter(new THREE.Vector3())
-  const maxSize = Math.max(size.x, size.y, size.z, 1)
+  const maxSize = Math.max(size.x, size.y, size.z, .001)
 
   model.position.x -= center.x
   model.position.y -= bounds.min.y
@@ -108,7 +109,11 @@ function resetView() {
   if (!loadedRoot) return
   // The catalog meshes were authored at different angles. Fit actual vertices
   // to the available perspective frustum, including asymmetric side brushes.
-  const direction = props.modelUrl.includes('/s8-')
+  const direction = props.view === 'top' || props.view === 'bottom'
+    ? new THREE.Vector3(0, props.view === 'top' ? 1 : -1, .011)
+    : /_robot$/i.test(loadedRoot.name)
+    ? new THREE.Vector3(-.52, .55, .86)
+    : props.modelUrl.includes('/s8-')
     ? new THREE.Vector3(.94, .57, -.45)
     : new THREE.Vector3(.59, .59, .89)
   direction.normalize()
@@ -117,7 +122,7 @@ function resetView() {
   const v = new THREE.Vector3()
   const halfFov = Math.tan(THREE.MathUtils.degToRad(camera.fov / 2))
   const width = halfFov * camera.aspect * .79
-  const height = halfFov * .85
+  const height = halfFov * (/_robot$/i.test(loadedRoot.name) ? .91 : .85)
   homeDistance = controls.minDistance
   orbitDistance = 0
   for (const band of profile) {
@@ -180,8 +185,16 @@ function loadModel() {
         disposeObject(gltf.scene)
         return
       }
-      loadedRoot = gltf.scene
-      const bounds = new THREE.Box3().setFromObject(gltf.scene)
+      // Keep the machine centred. Only detach the known separate dock;
+      // single-mesh products and other assemblies retain their original scene.
+      const [machine, dock] = gltf.scene.children
+      if (gltf.scene.children.length === 2 && /_robot$/i.test(machine.name) && /_dock$/i.test(dock.name)) {
+        loadedRoot = machine.removeFromParent()
+        disposeObject(dock)
+      } else {
+        loadedRoot = gltf.scene
+      }
+      const bounds = new THREE.Box3().setFromObject(loadedRoot)
       const size = bounds.getSize(new THREE.Vector3())
       if (!Number.isFinite(size.x + size.y + size.z) || Math.max(size.x, size.y, size.z) < 0.001) {
         clearLoadedModel()
@@ -232,7 +245,7 @@ function fitOrbit() {
   const c = Math.sqrt(1 - s * s)
   const halfFov = Math.tan(THREE.MathUtils.degToRad(camera.fov / 2))
   const horizontal = Math.hypot(c, 1 / (halfFov * camera.aspect * .91))
-  const height = halfFov * .90
+  const height = halfFov * (loadedRoot && /_robot$/i.test(loadedRoot.name) ? .935 : .90)
   let fit = homeDistance
   for (const { r, low, high } of profile) {
     if (low > high) continue
@@ -337,6 +350,7 @@ function initScene() {
 
 onMounted(initScene)
 watch(() => props.modelUrl, loadModel)
+watch(() => props.view, resetView)
 onBeforeUnmount(() => {
   resizeObserver?.disconnect()
   document.removeEventListener('fullscreenchange', syncFullscreen)
@@ -372,15 +386,15 @@ onBeforeUnmount(() => {
     </div>
     <template v-else>
       <div class="toolbar">
-        <b>360° 互动体验</b>
+        <b><svg width="18" height="18" viewBox="0 0 24 24" stroke="currentColor" stroke-width="1.6" fill="none" stroke-linejoin="round" aria-hidden="true"><path d="M12 2L21 7V17L12 22L3 17V7ZM3 7L12 12L21 7M12 12V22"/></svg>360° 互动体验</b>
         <div class="tools">
           <button type="button" aria-label="缩小" @click="zoom(1.22)">−</button>
           <button type="button" aria-label="放大" @click="zoom(.82)">+</button>
-          <button type="button" aria-label="重置 3D 视角" @click="resetView">↺</button>
+          <button type="button" aria-label="重置 3D 视角" @click="emit('home'); resetView()">↺</button>
           <button v-if="supportsFullscreen" type="button" :aria-label="isFullscreen ? '退出全屏' : '全屏查看'" @click="toggleFullscreen">{{ isFullscreen ? '×' : '⛶' }}</button>
         </div>
       </div>
-      <p class="hint">拖动旋转 · 双指缩放</p>
+      <p class="hint"><span class="hint-desktop">拖动旋转 · 用 ＋ / － 缩放</span><span class="hint-touch">拖动旋转 · 双指缩放</span></p>
     </template>
   </section>
 </template>
@@ -393,11 +407,16 @@ onBeforeUnmount(() => {
 .product-3d__canvas { position: absolute; inset: 7% 0 18%; z-index: 1; cursor: grab; min-height: 0; }
 .product-3d__canvas:active { cursor: grabbing; }
 .product-3d:not([data-render-state=ready]) .product-3d__canvas { visibility: hidden; }
-.toolbar, .tools { display: flex; align-items: center; gap: 6px; }
+.toolbar, .tools, .toolbar b { display: flex; align-items: center; gap: 6px; }
 .toolbar { position: absolute; left: 19px; right: 19px; top: 15px; justify-content: space-between; z-index: 2; font-size: 12px; letter-spacing: .04em; }
 .tools button, .state button { color: inherit; border: 0; border-radius: 32px; background: #fffaf0d9; font-size: 19px; width: 37px; height: 37px; }
 .tools button:hover { background: #fffaf0; }
 .hint { position: absolute; left: 0; right: 0; bottom: 15%; font-size: 12px; margin: 0; text-align: center; pointer-events: none; }
+.hint-touch { display: none; }
+@media (hover: none) and (pointer: coarse) {
+  .hint-desktop { display: none; }
+  .hint-touch { display: inline; }
+}
 .state { display: grid; position: absolute; inset: 4% 4% 17%; grid-template-rows: minmax(0, 1fr) auto; justify-items: center; text-align: center; font-size: 12px; }
 .product-3d[data-render-state=error] .state { inset: 6% 5% 8%; row-gap: 12px; }
 .product-3d[data-render-state=error] .state > div { display: grid; justify-items: center; gap: 10px; }

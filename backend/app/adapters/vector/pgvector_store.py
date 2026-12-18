@@ -2,10 +2,10 @@ from __future__ import annotations
 
 import json
 import math
-from collections.abc import Collection, Mapping, Sequence
+from collections.abc import Collection, Sequence
 from typing import Any
 
-from sqlalchemy import text
+from sqlalchemy import RowMapping, text
 from sqlalchemy.ext.asyncio import AsyncEngine
 
 from backend.app.rag.models import Chunk, DocumentType, ScoredChunk, SourceLocation
@@ -225,7 +225,7 @@ def _payload(chunk: Chunk, embedding: str) -> dict[str, str]:
     }
 
 
-def _chunk_from_row(row: Mapping[str, Any]) -> Chunk:
+def _chunk_from_row(row: RowMapping) -> Chunk:
     location = _json_object(row["location"])
     return Chunk(
         document_id=str(row["document_id"]),

@@ -7,6 +7,7 @@ from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 
+from backend.app.application.ports import RedisCommands
 from backend.app.core.errors import AppError
 
 
@@ -64,7 +65,7 @@ class RedisSecurityRateLimiter:
     return 0
     """
 
-    def __init__(self, client) -> None:
+    def __init__(self, client: RedisCommands) -> None:
         self._client = client
 
     async def retry_after(self, key: str, limit: RateLimit) -> int | None:

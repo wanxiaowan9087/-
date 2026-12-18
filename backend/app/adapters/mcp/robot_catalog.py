@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import json
 import sys
+from contextlib import suppress
 from dataclasses import dataclass
 from typing import Any
 
@@ -34,15 +35,21 @@ class RobotCatalogMcpClient:
     response cannot poison another user's conversation.
     """
 
-    async def recommend(self, query: str, *, limit: int = 3) -> tuple[RecommendedRobot, ...]:
-        result = await self._call("robot_catalog_recommend", {"query": query, "limit": limit})
+    async def recommend(
+        self, query: str, *, limit: int = 3, budget_max: int | None = None
+    ) -> tuple[RecommendedRobot, ...]:
+        arguments: dict[str, Any] = {"query": query, "limit": limit}
+        # Respect the server schema without rounding a low ceiling up to 1000.
+        if budget_max is not None and 1000 <= budget_max <= 10000:
+            arguments["budget_max"] = budget_max
+        result = await self._call("robot_catalog_recommend", arguments)
         items = result.get("items")
         if not isinstance(items, list):
             raise RobotCatalogMcpError("robot catalog returned no recommendation list")
         recommendations: list[RecommendedRobot] = []
         for item in items:
             if not isinstance(item, dict):
-                continue
+                raise RobotCatalogMcpError("invalid catalog row")
             try:
                 recommendations.append(
                     RecommendedRobot(
@@ -62,7 +69,9 @@ class RobotCatalogMcpClient:
                 )
             except (KeyError, TypeError, ValueError) as error:
                 raise RobotCatalogMcpError("robot catalog returned an invalid product") from error
-        return tuple(recommendations)
+        return tuple(
+            item for item in recommendations if budget_max is None or 0 < item.price <= budget_max
+        )
 
     async def _call(self, tool_name: str, arguments: dict[str, Any]) -> dict[str, Any]:
         process = await asyncio.create_subprocess_exec(
@@ -85,24 +94,30 @@ class RobotCatalogMcpClient:
                 process.communicate((json.dumps(request, ensure_ascii=False) + "\n").encode()),
                 timeout=3.0,
             )
-        except TimeoutError as error:
-            process.kill()
-            await process.wait()
-            raise RobotCatalogMcpError("robot catalog MCP timed out") from error
+        except (asyncio.CancelledError, TimeoutError, OSError) as error:
+            if process.returncode is None:
+                with suppress(ProcessLookupError):
+                    process.kill()
+                await process.wait()
+            if isinstance(error, asyncio.CancelledError):
+                raise
+            raise RobotCatalogMcpError("robot catalog MCP interrupted") from error
         if process.returncode not in {0, None}:
             raise RobotCatalogMcpError("robot catalog MCP is unavailable")
         try:
             envelope = json.loads(stdout.decode("utf-8").strip())
             result = envelope["result"]
-            if result.get("isError"):
+            if not isinstance(result, dict) or result.get("isError"):
                 raise RobotCatalogMcpError("robot catalog MCP rejected the request")
             structured = result["structuredContent"]
-        except (KeyError, TypeError, json.JSONDecodeError) as error:
+        except (KeyError, TypeError, UnicodeDecodeError, json.JSONDecodeError) as error:
             raise RobotCatalogMcpError("robot catalog MCP returned an invalid response") from error
         if not isinstance(structured, dict):
             raise RobotCatalogMcpError("robot catalog MCP returned malformed data")
         return structured
 
 
-async def recommend_robots(query: str, *, limit: int = 3) -> tuple[RecommendedRobot, ...]:
-    return await RobotCatalogMcpClient().recommend(query, limit=limit)
+async def recommend_robots(
+    query: str, *, limit: int = 3, budget_max: int | None = None
+) -> tuple[RecommendedRobot, ...]:
+    return await RobotCatalogMcpClient().recommend(query, limit=limit, budget_max=budget_max)

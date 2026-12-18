@@ -10,18 +10,20 @@ from typing import Protocol
 from uuid import NAMESPACE_URL, uuid4, uuid5
 from zoneinfo import ZoneInfo
 
+from ..core.circuit_breaker import CircuitBreaker, CircuitOpen
 from ..rag.citations import CitationService
 from ..rag.evidence import (
     assess_evidence,
     claim_requires_binding,
     select_citation_hits,
     select_claim_evidence,
+    select_extractive_followup_hits,
     select_query_evidence_hits,
 )
 from ..rag.models import Chunk, Citation, DocumentType, RetrievalResult, SearchHit
 from ..rag.ports import RetrieverPort
 from ..rag.retrieval import RetrievalUnavailable
-from ..rag.retrieval_planning import is_collection_query, select_context_hits
+from ..rag.retrieval_planning import _requested_models, is_collection_query, select_context_hits
 from ..rag.security import (
     render_untrusted_context,
     scan_retrieved_content,
@@ -43,14 +45,29 @@ from .contracts import (
     ToolOutcome,
     utc_now,
 )
+from .customer_skills import exact_model_overview, manual_reply, plan_support, pet_fit_answer, pet_fit_evidence, pet_fit_followup
 from .customer_tools import (
-    get_user_usage_summary,
+    build_customer_tool_registry,
     reset_request_context,
     set_request_context,
 )
+from .household import (
+    household_answer,
+    household_pick,
+    household_selection,
+    resume_selection,
+    shopping_budget_max,
+)
 from .memory import NullMemoryCoordinator
 from .ports import ModelTimeout, ModelUnavailable, ReActEnginePort, TokenSink
-from .route_graph import EvidencePolisher, route_memory_then_knowledge
+from .profile import answer_color_recall, answer_device_recall, confirm_name, recorded_name
+from .route_graph import (
+    EvidencePolisher,
+    MemoryFallback,
+    is_specific_seasonal_care,
+    route_memory_then_knowledge,
+    short_model_overview,
+)
 from .safety import (
     DeterministicReviewPolicy,
     DraftGate,
@@ -61,7 +78,7 @@ from .safety import (
     classify_user_risk,
     required_fields_missing,
 )
-from .tooling import CancellationToken
+from .tooling import CancellationToken, ToolExecutor
 from .tracing import RunStateMachine, TraceRecorder
 
 logger = logging.getLogger(__name__)
@@ -138,6 +155,19 @@ def _renumber_ordered_lists(content: str) -> str:
 
 def format_user_visible_answer(content: str) -> str:
     """Normalize compact model lists so each recommendation remains scannable."""
+    # Table rows are structural line breaks. Sentence/list normalization must
+    # not insert blank lines inside a cell or merge a source table into prose.
+    tables: list[str] = []
+
+    def preserve_table(match: re.Match[str]) -> str:
+        tables.append(match.group(0))
+        return f"\x00ZENMOP_TABLE_{len(tables) - 1}\x00"
+
+    content = re.sub(
+        r"(?m)^[ \t]*\|[^\n]*\n[ \t]*\|[ :|\-]+\|[ \t]*(?:\n[ \t]*\|[^\n]*)*",
+        preserve_table,
+        content,
+    )
     # Strip emphasis first because providers often wrap the whole marker in
     # Markdown (``**1. item**``), which otherwise hides it from the list parser.
     content = re.sub(r"\*\*(.+?)\*\*", r"\1", content)
@@ -149,7 +179,10 @@ def format_user_visible_answer(content: str) -> str:
     )
     formatted = re.sub(r"(?<=[。！？!?])(?=[^\n])", "\n\n", formatted)
     formatted = re.sub(r"\n{3,}", "\n\n", formatted)
-    return re.sub(r"[ \t]{2,}", " ", formatted).strip()
+    formatted = re.sub(r"[ \t]{2,}", " ", formatted).strip()
+    for index, table in enumerate(tables):
+        formatted = formatted.replace(f"\x00ZENMOP_TABLE_{index}\x00", table)
+    return formatted
 
 
 def is_catalog_inventory_intent(text: str) -> bool:
@@ -224,10 +257,55 @@ def is_catalog_recommendation_intent(text: str) -> bool:
             "最适合",
         )
     )
-    return robot_subject and selection_marker
+    return (robot_subject and selection_marker) or household_selection(compact)
 
 
-def format_catalog_inventory(products: Sequence[CatalogProduct]) -> str:
+def compared_catalog_series(text: str) -> tuple[str, ...]:
+    """Identify explicit comparisons of at least two curated product series."""
+    compact = re.sub(r"[\s\-_]", "", text).casefold()
+    comparison_markers = ("比较", "对比", "区别", "不同", "哪个好", "哪个更", "怎么选")
+    if not any(marker in compact for marker in comparison_markers):
+        return ()
+    series = tuple(name for name in ("s8", "x9", "m6") if name in compact)
+    return series if len(series) >= 2 else ()
+
+
+def format_catalog_series_comparison(
+    products: Sequence[CatalogProduct], series: Sequence[str]
+) -> str:
+    """Compare only catalog-backed models, without declaring a universal winner."""
+    lines = ["这几个系列各有不同型号；我先按现有产品目录比较，不能只凭系列名断定哪款一定更值得买。"]
+    for index, name in enumerate(series, 1):
+        matches = sorted(
+            (
+                product
+                for product in products
+                if product.product_id.casefold().startswith(f"{name}-")
+            ),
+            key=lambda product: -product.price,
+        )
+        if not matches:
+            continue
+        descriptions = []
+        for product in matches:
+            highlights = "、".join(product.highlights[:2])
+            scenes = "、".join(product.recommended_for[:2])
+            descriptions.append(f"{product.name}：{highlights}；适合{scenes}")
+        lines.append(f"{index}. {name.upper()} 系列：" + "。".join(descriptions) + "。")
+    product_ids = {product.product_id for product in products}
+    if {"s8-luna", "m6-terra"} <= product_ids and {"s8", "m6"} <= set(series):
+        lines.append(
+            "怎么选：重视夜间清洁和自动集尘，先看 S8 皓月；"
+            "以木地板、瓷砖护理和水量调节为主，先看 M6 霞陶。"
+            "如果面积或预算更小，再比较 S8 Air 与 M6 Mini。"
+        )
+    lines.append("如果你告诉我具体型号、地面材质、房屋面积和预算，我可以进一步帮你缩小选择范围。")
+    return "\n\n".join(lines)
+
+
+def format_catalog_inventory(
+    products: Sequence[CatalogProduct], *, budget_max: int | None = None
+) -> str:
     """Render the complete curated catalog without relying on top-k retrieval."""
     unique: dict[str, CatalogProduct] = {}
     for product in products:
@@ -237,6 +315,8 @@ def format_catalog_inventory(products: Sequence[CatalogProduct]) -> str:
     if not items:
         return "当前没有可用的产品目录资料。"
     lines = [f"目前目录中共有 {len(items)} 款扫地机器人："]
+    if budget_max is not None:
+        lines = [f"目录中参考价不超过 {budget_max} 元的扫地机器人有 {len(items)} 款："]
     for index, product in enumerate(items, 1):
         price = f"，参考价 {product.price} 元" if product.price > 0 else ""
         lines.append(f"{index}. {product.name}（{product.model}）{price}")
@@ -244,16 +324,19 @@ def format_catalog_inventory(products: Sequence[CatalogProduct]) -> str:
     return "\n".join(lines)
 
 
-def format_catalog_recommendations(products: Sequence[CatalogProduct]) -> str:
+def format_catalog_recommendations(
+    products: Sequence[CatalogProduct], *, budget_max: int | None = None, query: str = ""
+) -> str:
     """Render a safe recommendation from the same records used for cards.
 
-    This is a fallback only for a successful MCP lookup whose model draft
-    cannot be bound to a product claim.  It keeps the final text and product
-    cards on one source of truth instead of publishing a refusal beside cards.
+    Used for capped recommendations and when a model draft cannot be bound to
+    catalog evidence. Filter before deduplication and top-k selection.
     """
 
     unique: dict[str, CatalogProduct] = {}
     for product in products:
+        if budget_max is not None and not 0 < product.price <= budget_max:
+            continue
         if product.product_id and product.product_id not in unique:
             unique[product.product_id] = product
     items = tuple(unique.values())[:3]
@@ -261,6 +344,10 @@ def format_catalog_recommendations(products: Sequence[CatalogProduct]) -> str:
         return "当前没有可用的产品目录资料。"
 
     lines = ["我根据当前产品目录，先给你推荐以下型号："]
+    if budget_max is not None:
+        lines = [f"按参考价不超过 {budget_max} 元筛选，可以先比较这几款："]
+        if "木地板" in query and not any("木地板" in p.recommended_for for p in items):
+            lines.insert(0, "这些机型的目录未注明适合木地板，不能确认木地板适配性。")
     for index, product in enumerate(items, 1):
         details: list[str] = []
         if product.highlights:
@@ -271,7 +358,8 @@ def format_catalog_recommendations(products: Sequence[CatalogProduct]) -> str:
             details.append(f"参考价：{product.price} 元")
         suffix = f"，{'；'.join(details)}" if details else ""
         lines.append(f"{index}. {product.name}（{product.model}）{suffix}")
-    lines.append("如果你告诉我房屋面积、地面材质和预算，我可以继续帮你缩小范围。")
+    if budget_max is None:
+        lines.append("如果你告诉我房屋面积、地面材质和预算，我可以继续帮你缩小范围。")
     return "\n".join(lines)
 
 
@@ -334,13 +422,8 @@ PROFILE_INTENT_PATTERNS = (
     "我的名字",
     "我是谁",
     "用户是谁",
-    "我的型号",
-    "我使用的型号",
-    "我用的型号",
-    "我的设备",
 )
 USER_NAME_INTENT_PATTERNS = ("我叫什么", "我的名字", "我是谁", "用户是谁")
-USER_NAME_FACT_MARKERS = ("名字", "姓名", "昵称", "称呼", "叫我", "我叫")
 RECENT_HISTORY_INTENT_PATTERNS = (
     "刚才说了什么",
     "刚才说什么",
@@ -419,20 +502,28 @@ def answer_greeting_intent(user_text: str) -> str | None:
 
 def answer_profile_intent(user_text: str, context: MemoryContext) -> str | None:
     compact = re.sub(r"\s+", "", user_text)
+    compact = re.sub(r"我(?:现在|如今|目前)(?=叫)", "我", compact)
+    compact = compact.replace("我叫做什么", "我叫什么")
+    if re.fullmatch(r"(?:那|那么)?我呢[？?。]*", compact):
+        return "你想问我记得你的哪些信息，还是想让我按你家的情况推荐一款扫地机器人？"
+    if scoped := (
+        answer_device_recall(compact, context)
+        or answer_color_recall(compact, context)
+        or confirm_name(compact, context)
+    ):
+        return scoped
     if not any(pattern in compact for pattern in PROFILE_INTENT_PATTERNS):
         return None
-    facts = [fact.content for fact in context.facts]
     if any(pattern in compact for pattern in USER_NAME_INTENT_PATTERNS):
-        identity_facts = [
-            fact for fact in facts if any(marker in fact for marker in USER_NAME_FACT_MARKERS)
-        ]
-        if not identity_facts:
-            return "我目前没有足够的个人资料来确认你的称呼。"
-        return "记得，你的名字是" + "、".join(
-            re.sub(r"^(?:我的)?(?:名字|姓名|昵称|称呼)是", "", fact).strip()
-            for fact in identity_facts
-        ) + "。"
+        if name := recorded_name(context):
+            return f"记得，你之前告诉我你叫{name}。"
+        return "我目前没有足够的个人资料来确认你的称呼。"
+    if plan_support(compact).skills or _requested_models(compact):
+        return None
+    facts = [fact.content for fact in context.facts if fact.active]
     preferences = [fact for fact in facts if "偏好" in fact or "喜欢" in fact or "请用" in fact]
+    if "我的偏好" in compact:
+        return "你说过的偏好有" + "、".join(preferences) + "。" if preferences else "暂未记录偏好。"
     lines = [f"会话摘要：{context.summary}" if context.summary else "会话摘要：暂无已生成摘要。"]
     lines.append("我记得的相关信息：" + ("；".join(facts) if facts else "暂时没有"))
     lines.append("你的使用偏好：" + ("；".join(preferences) if preferences else "暂时没有稳定记录"))
@@ -491,8 +582,10 @@ def answer_recent_history_intent(user_text: str, context: MemoryContext) -> str 
 
 def answer_memory_intent(user_text: str, context: MemoryContext) -> str | None:
     """Single memory-routing entry: short-term recall, then durable user facts."""
-    return answer_recent_history_intent(user_text, context) or answer_profile_intent(
-        user_text, context
+    return (
+        household_answer(user_text, context)
+        or answer_recent_history_intent(user_text, context)
+        or answer_profile_intent(user_text, context)
     )
 
 
@@ -528,10 +621,16 @@ class UsageSummaryRuntimePort(Protocol):
 class RuntimeConfig:
     confidence_threshold: float = 0.65
     citation_limit: int = 3
+    retrieval_timeout_seconds: float = 12.0
+    generation_timeout_seconds: float = 30.0
 
     def __post_init__(self) -> None:
         if not 0.0 <= self.confidence_threshold <= 1.0:
             raise ValueError("confidence_threshold must be between 0 and 1")
+        if self.generation_timeout_seconds <= 0:
+            raise ValueError("generation timeout must be positive")
+        if self.retrieval_timeout_seconds <= 0:
+            raise ValueError("retrieval timeout must be positive")
         if self.citation_limit < 1:
             raise ValueError("citation_limit must be positive")
 
@@ -552,8 +651,10 @@ class AgentRuntime:
         draft_gate: DraftGate | None = None,
         config: RuntimeConfig = RuntimeConfig(),
         evidence_polisher: EvidencePolisher | None = None,
+        memory_fallback: MemoryFallback | None = None,
     ) -> None:
         self._react_engine = react_engine
+        self._generation_guard = CircuitBreaker("chat_generation", failures=(ModelTimeout,))
         self._retriever = retriever
         self._memory = memory or NullMemoryCoordinator()
         self._usage_summary = usage_summary
@@ -565,6 +666,7 @@ class AgentRuntime:
         self._draft_gate = draft_gate or DraftGate()
         self._config = config
         self._evidence_polisher = evidence_polisher
+        self._memory_fallback = memory_fallback
 
     @property
     def supports_token_streaming(self) -> bool:
@@ -587,7 +689,12 @@ class AgentRuntime:
         try:
             token.checkpoint()
             context_token = set_request_context(request.subject_id, request.session_id)
-            identity_answer = answer_identity_intent(request.user_text)
+            if request.report_tool_executions:
+                self._record_tool_executions(trace, request.report_tool_executions)
+            identity_answer = (
+                answer_identity_intent(request.user_text)
+                if request.mode is ConversationMode.CHAT else None
+            )
             if identity_answer is not None:
                 step = trace.start(
                     StepType.POLICY,
@@ -641,7 +748,10 @@ class AgentRuntime:
                     model_name="deterministic-greeting",
                     retrieval_strategy="greeting-intent",
                 )
-            calendar_answer = answer_calendar_intent(request.user_text)
+            calendar_answer = (
+                answer_calendar_intent(request.user_text)
+                if request.mode is ConversationMode.CHAT else None
+            )
             if calendar_answer is not None:
                 step = trace.start(
                     StepType.POLICY,
@@ -669,8 +779,44 @@ class AgentRuntime:
                     retrieval_strategy="calendar-intent",
                 )
             memory_context = await self._prepare_memory(request, trace, degraded)
+            remember_statement = getattr(self._memory, "remember_statement", None)
+            if remember_statement is not None:
+                try:
+                    confirmation = await remember_statement(
+                        request.subject_id,
+                        ConversationMessage(
+                            message_id=request.user_message_id,
+                            role="user",
+                            content=request.user_text,
+                            created_at=utc_now(),
+                        ),
+                    )
+                except Exception:
+                    logger.warning(
+                        "explicit memory update degraded", exc_info=True,
+                        extra={"component": "memory"},
+                    )
+                    confirmation = None
+                    degraded.append("memory_update_degraded")
+                if confirmation is not None:
+                    state.transition(RunStatus.COMPLETED)
+                    return AgentRunResult(
+                        run_id=run_id,
+                        status=state.status,
+                        public_content=confirmation,
+                        candidate_content=None,
+                        citations=(),
+                        trace=trace.snapshot(),
+                        confidence=1.0,
+                        confidence_threshold=self._config.confidence_threshold,
+                        degraded_dependencies=tuple(dict.fromkeys(degraded)),
+                        model_name="personal-memory",
+                        retrieval_strategy="explicit-user-assertion",
+                    )
             compact_request = re.sub(r"\s+", "", request.user_text)
-            if any(pattern in compact_request for pattern in USAGE_SUMMARY_INTENT_PATTERNS):
+            if request.mode is ConversationMode.CHAT and any(
+                pattern in compact_request for pattern in USAGE_SUMMARY_INTENT_PATTERNS
+            ):
                 if self._usage_summary is None:
                     # Keep isolated runtime tests and non-platform adapters useful;
                     # the production bootstrap always supplies the durable snapshot provider.
@@ -679,8 +825,22 @@ class AgentRuntime:
                         or "当前还没有可用的使用总结。"
                     )
                 else:
-                    tool_result = await get_user_usage_summary(self._usage_summary)
-                    usage_summary_answer = tool_result.display_content
+                    registry = build_customer_tool_registry(
+                        usage_summary_provider=self._usage_summary
+                    )
+                    call = await ToolExecutor(registry).execute(
+                        "get_user_usage_summary", {}, cancellation=token
+                    )
+                    trace.record_tool(call)
+                    token.checkpoint()
+                    if call.outcome is ToolOutcome.SUCCEEDED and call.result_preview:
+                        usage_summary_answer = call.result_preview
+                    else:
+                        degraded.append(call.tool_name)
+                        usage_summary_answer = (
+                            "暂时读不到你的使用记录，请稍后再试。"
+                            "你也可以直接告诉我想了解哪款机器。"
+                        )
                 state.transition(RunStatus.COMPLETED)
                 memory_warning = await self._extract_memory(request)
                 return AgentRunResult(
@@ -715,34 +875,122 @@ class AgentRuntime:
                     model_name="deterministic-input-guard",
                     retrieval_strategy="input-guard",
                 )
-            if request.report_tool_executions:
-                self._record_tool_executions(trace, request.report_tool_executions)
-            if request.catalog_products and is_catalog_inventory_intent(request.user_text):
+            selection = resume_selection(request.user_text, memory_context)
+            budget_max = (
+                shopping_budget_max(request.user_text)
+                if request.mode is ConversationMode.CHAT else None
+            )
+            catalog_checked = request.catalog_checked or bool(request.catalog_products)
+            if budget_max is not None:
+                request = replace(
+                    request,
+                    catalog_products=tuple(
+                        p for p in request.catalog_products
+                        if p.product_id and 0 < p.price <= budget_max
+                    ),
+                )
+            needs_manual = any(
+                skill.key in {"care", "fault", "power"}
+                for skill in plan_support(request.user_text).skills
+            )
+            inventory = is_catalog_inventory_intent(request.user_text)
+            bounded_selection = (
+                budget_max is not None and not needs_manual
+                and (is_catalog_recommendation_intent(selection) or inventory)
+            )
+            safe_pick = (
+                request.mode is ConversationMode.CHAT and not request.user_requested_human
+                and not any(classify_user_risk(request.user_text))
+                and not self._detector.scan(request.user_text, source="user")
+            )
+            pick = (
+                household_pick(selection, request.catalog_products)
+                if request.catalog_products and safe_pick else None
+            )
+            if bounded_selection and not request.catalog_products and safe_pick:
+                pick = (
+                    f"当前目录里没有参考价在 {budget_max} 元以内的机型。你愿意调整预算吗？"
+                    if catalog_checked else "暂时无法核对目录价格，请稍后再试。"
+                )
+            if pick or (request.catalog_products and inventory and safe_pick):
                 step = trace.start(
                     StepType.TOOL,
-                    "reading the complete curated robot catalog",
+                    "matching shopping constraints" if pick else "reading robot catalog",
                 )
                 state.transition(RunStatus.COMPLETED)
                 trace.finish(
                     step,
-                    StepStatus.SUCCEEDED,
-                    f"catalog inventory loaded: {len(request.catalog_products)} products",
+                    StepStatus.SUCCEEDED if catalog_checked else StepStatus.FAILED,
+                    f"catalog matched: {len(request.catalog_products)} products"
+                    if catalog_checked else "catalog prices unavailable",
                 )
+                pick_citations: tuple[Citation, ...] = ()
+                if pick:
+                    selected_models = set(_requested_models(pick))
+                    selected = [p for p in request.catalog_products if p.model in selected_models]
+                    evidence = _with_catalog_evidence(
+                        RetrievalResult(hits=(), confidence=0.0), selected
+                    )
+                    pick_citations = self._citations.build(evidence.hits, limit=2)
                 memory_warning = await self._extract_memory(request)
                 return AgentRunResult(
                     run_id=run_id,
                     status=state.status,
-                    public_content=format_catalog_inventory(request.catalog_products),
+                    public_content=pick or format_catalog_inventory(
+                        request.catalog_products, budget_max=budget_max
+                    ),
                     candidate_content=None,
-                    citations=(),
+                    citations=pick_citations,
                     trace=trace.snapshot(),
-                    confidence=1.0,
+                    confidence=1.0 if catalog_checked else 0.0,
                     confidence_threshold=self._config.confidence_threshold,
                     degraded_dependencies=tuple(dict.fromkeys(degraded)),
                     memory_warning=memory_warning,
                     model_name="curated-catalog",
-                    retrieval_strategy="catalog-inventory",
+                    retrieval_strategy=(
+                        "catalog-budget" if bounded_selection
+                        else "catalog-household" if pick else "catalog-inventory"
+                    ),
                 )
+            compared_series = compared_catalog_series(request.user_text)
+            if request.catalog_products and compared_series and not needs_manual and safe_pick:
+                step = trace.start(StepType.TOOL, "comparing curated catalog series")
+                matching_products = tuple(
+                    product
+                    for product in request.catalog_products
+                    if any(
+                        product.product_id.casefold().startswith(f"{name}-")
+                        for name in compared_series
+                    )
+                )
+                available_series = {
+                    product.product_id.casefold().split("-", 1)[0]
+                    for product in matching_products
+                }
+                if set(compared_series) <= available_series:
+                    state.transition(RunStatus.COMPLETED)
+                    trace.finish(
+                        step, StepStatus.SUCCEEDED,
+                        "catalog series comparison grounded in MCP records",
+                    )
+                    memory_warning = await self._extract_memory(request)
+                    return AgentRunResult(
+                        run_id=run_id,
+                        status=state.status,
+                        public_content=format_catalog_series_comparison(
+                            matching_products, compared_series
+                        ),
+                        candidate_content=None,
+                        citations=(),
+                        trace=trace.snapshot(),
+                        confidence=1.0,
+                        confidence_threshold=self._config.confidence_threshold,
+                        degraded_dependencies=tuple(dict.fromkeys(degraded)),
+                        memory_warning=memory_warning,
+                        model_name="curated-catalog",
+                        retrieval_strategy="catalog-series-comparison",
+                    )
+                trace.finish(step, StepStatus.FAILED, "requested series missing from catalog")
             # Explicit LangGraph route: inspect durable memory first, then
             # perform grounded retrieval.  This keeps ordinary questions from
             # being answered with unrelated profile/device data and gives the
@@ -751,6 +999,7 @@ class AgentRuntime:
                 request.user_text,
                 memory_context,
                 answer_memory=answer_memory_intent,
+                memory_fallback=self._memory_fallback,
                 retrieve=lambda query: self._retrieve(query, trace, degraded),
                 polish=self._evidence_polisher,
             )
@@ -777,16 +1026,42 @@ class AgentRuntime:
             if retrieval is None:
                 retrieval = RetrievalResult(hits=(), confidence=0.0, strategy="memory-route")
             if request.catalog_products:
+                if bounded_selection:
+                    # Only the priced catalog rows can establish affordability. Preserve
+                    # source-conflict flags and both pre- and post-generation policy gates.
+                    retrieval = replace(retrieval, hits=())
                 retrieval = _with_catalog_evidence(retrieval, request.catalog_products)
             if request.mode is ConversationMode.REPORT and request.report_context:
                 retrieval = _with_report_evidence(retrieval, request)
-            context_hits = select_context_hits(request.user_text, retrieval.hits)
+            grounded_query = route.get("retrieval_query", request.user_text)
+            plan = (
+                plan_support(grounded_query, retrieval.intent_topics)
+                if request.mode is ConversationMode.CHAT else None
+            )
+            if plan:
+                step = trace.start(StepType.REASONING, "planning support reply")
+                trace.finish(step, StepStatus.SUCCEEDED, plan.summary)
+            context_hits = select_context_hits(
+                grounded_query, retrieval.hits,
+                section_groups=plan.evidence_groups(grounded_query) if plan else (),
+            )
             evidence_assessment = assess_evidence(
-                request.user_text,
+                grounded_query,
                 context_hits,
                 confidence=retrieval.confidence,
+                allow_filter_reinstallation=(
+                    request.mode is ConversationMode.CHAT
+                    and grounded_query == request.user_text.strip()
+                ),
             )
+            filter_candidate = evidence_assessment.filter_reinstallation_candidate
+            filter_hit = filter_candidate if evidence_assessment.supported else None
             rendered_evidence = render_untrusted_context(context_hits)
+            if grounded_query != request.user_text:
+                rendered_evidence = (
+                    "本轮追问结合当前会话后的问题范围（不是产品事实）："
+                    f"{grounded_query}\n\n{rendered_evidence}"
+                )
             polished_context = route.get("polished_context")
             if polished_context:
                 rendered_evidence = (
@@ -797,6 +1072,12 @@ class AgentRuntime:
 
             user_injection = self._detector.scan(request.user_text, source="user")
             retrieved_injection = scan_retrieved_content(context_hits, self._detector)
+            for guide_hit in evidence_assessment.filter_guide_hits:
+                # Competing or malformed guide fragments may be below the normal scan threshold.
+                chunk = guide_hit.chunk
+                retrieved_injection += self._detector.scan(
+                    chunk.content, source=f"retrieved:{chunk.chunk_id}"
+                )
             high_risk, sensitive_claim, warranty_claim = classify_user_risk(request.user_text)
             missing_required_fields = required_fields_missing(request.user_text)
             citation_limit = (
@@ -804,10 +1085,46 @@ class AgentRuntime:
                 if is_collection_query(request.user_text)
                 else self._config.citation_limit
             )
-            preliminary_hits = select_query_evidence_hits(
-                request.user_text,
+            preliminary_hits = (filter_hit,) if filter_hit else select_query_evidence_hits(
+                grounded_query,
                 context_hits,
                 limit=citation_limit,
+            )
+            fallback = (
+                manual_reply(
+                    grounded_query, plan_support(grounded_query), context_hits, citation_limit
+                )
+                if plan and not (high_risk or sensitive_claim or warranty_claim
+                                 or evidence_assessment.knowledge_boundary_unsupported)
+                else None
+            )
+            overview = None
+            if (
+                request.mode is ConversationMode.CHAT
+                and (overview_model := short_model_overview(request.user_text))
+                and grounded_query == f"{overview_model} 使用说明 型号定位 介绍"
+                and not (high_risk or sensitive_claim or warranty_claim)
+            ):
+                overview = exact_model_overview(overview_model, context_hits)
+                if overview:
+                    fallback = overview
+                    preliminary_hits = tuple(
+                        hit for hit in context_hits if hit.chunk.chunk_id in overview.cited_chunk_ids
+                    )
+            if filter_hit:
+                fallback = ModelDraft(
+                    content=(
+                        "别马上装。请等滤网完全干燥后再装回。"
+                        "滤网能否水洗，请以对应型号的说明书为准。"
+                    ),
+                    cited_chunk_ids=(filter_hit.chunk.chunk_id,),
+                    model_name="deterministic-filter-care",
+                )
+            seasonal_care = bool(fallback and is_specific_seasonal_care(grounded_query))
+            use_manual = bool(
+                fallback and (
+                    overview or filter_hit or seasonal_care or "vector_store" in retrieval.degraded_dependencies
+                )
             )
             preliminary_citations = self._citations.build(
                 preliminary_hits,
@@ -822,7 +1139,7 @@ class AgentRuntime:
                     confidence=retrieval.confidence,
                     has_evidence=bool(context_hits),
                     citations_valid=(bool(preliminary_citations) and preliminary_validation.valid),
-                    evidence_reliable=evidence_assessment.supported,
+                    evidence_reliable=evidence_assessment.supported or use_manual,
                     knowledge_boundary_unsupported=(
                         evidence_assessment.knowledge_boundary_unsupported
                     ),
@@ -835,6 +1152,55 @@ class AgentRuntime:
                     user_requested_human=request.user_requested_human,
                 )
             )
+            # A plain pet-fit question about the spot cleaner can be answered
+            # from its exact task/boundary paragraph even if semantic ranking
+            # is degraded. No cross-SKU claim is included without its own source.
+            if (
+                request.mode is ConversationMode.CHAT
+                and _requested_models(grounded_query) == ("M6-SPOT",)
+                and pet_fit_followup(request.user_text)
+                and not (
+                    high_risk or sensitive_claim or warranty_claim or missing_required_fields
+                    or user_injection or retrieved_injection or retrieval.conflicting_sources
+                    or evidence_assessment.knowledge_boundary_unsupported or request.user_requested_human
+                )
+            ):
+                spot = pet_fit_evidence("M6-SPOT", retrieval.hits)
+                if spot and not scan_retrieved_content((spot,), self._detector):
+                    comb = pet_fit_evidence("X9-COMB", retrieval.hits)
+                    if comb is None:
+                        alternative = await self._retrieve(
+                            "X9-COMB 宠物毛发 分段胶刷 适合什么任务", trace, degraded,
+                        )
+                        if not alternative.conflicting_sources:
+                            comb = pet_fit_evidence("X9-COMB", alternative.hits)
+                    if comb and scan_retrieved_content((comb,), self._detector):
+                        comb = None
+                    selected = (spot, comb) if comb else (spot,)
+                    fit_sources = self._citations.build(selected, limit=len(selected))
+                    verified = self._citations.validate(fit_sources, [hit.chunk for hit in selected])
+                    hard_evidence_confidence = max(retrieval.confidence, self._config.confidence_threshold)
+                    fit_decision = self._policy.decide(PolicyInput(
+                        confidence=hard_evidence_confidence,
+                        has_evidence=True,
+                        evidence_reliable=True,
+                        citations_valid=len(fit_sources) == len(selected) and verified.valid,
+                    ))
+                    if fit_decision.action is PolicyAction.PUBLISH:
+                        step = trace.start(StepType.POLICY, "checking exact task-fit passages")
+                        trace.finish(step, StepStatus.SUCCEEDED, "spot-cleaning limits and supported pet-fit evidence")
+                        state.transition(RunStatus.COMPLETED)
+                        return AgentRunResult(
+                            run_id=run_id, status=state.status,
+                            public_content=pet_fit_answer("M6-SPOT", comb is not None),
+                            candidate_content=None, citations=fit_sources, trace=trace.snapshot(),
+                            confidence=hard_evidence_confidence, confidence_threshold=self._config.confidence_threshold,
+                            degraded_dependencies=tuple(dict.fromkeys(degraded)),
+                            memory_warning=await self._extract_memory(request),
+                            model_name="deterministic-task-fit",
+                            retrieval_strategy=retrieval.strategy,
+                        )
+
             if preliminary_decision.action is not PolicyAction.PUBLISH:
                 candidate = (
                     "检测到需要人工确认的请求，未生成可发布结论。"
@@ -853,65 +1219,72 @@ class AgentRuntime:
                     degraded=degraded,
                 )
 
-            generation_step = trace.start(
-                StepType.GENERATION, "generating answer with ReAct engine"
-            )
+            generation_step = trace.start(StepType.GENERATION, "preparing grounded reply")
             try:
                 model_request = AgentModelRequest(
                     run_id=run_id,
                     mode=request.mode,
                     user_text=request.user_text,
                     rendered_context=rendered_evidence,
-                    short_term_messages=memory_context.window,
+                    # prepare_chat stores the turn before generation. A retry may
+                    # target an earlier message, and equal text can be intentional.
+                    short_term_messages=tuple(
+                        message for message in memory_context.window
+                        if message.role != "user" or message.message_id != request.user_message_id
+                    ),
                     conversation_summary=memory_context.summary,
                     long_term_facts=memory_context.facts,
                     report_scope=request.report_scope,
                     report_context=request.report_context,
+                    resolved_user_text=grounded_query,
+                    intent_topics=retrieval.intent_topics,
                 )
-                if on_token is not None and self.supports_token_streaming:
-                    draft = await self._react_engine.generate(
-                        model_request, token, on_token=on_token
+                if bounded_selection and request.catalog_products:
+                    hits = context_hits[: min(3, citation_limit)]
+                    by_id = {p.product_id: p for p in request.catalog_products}
+                    draft = ModelDraft(
+                        content=format_catalog_recommendations(
+                            [by_id[str(hit.chunk.metadata["product_id"])] for hit in hits],
+                            budget_max=budget_max, query=selection,
+                        ),
+                        cited_chunk_ids=tuple(hit.chunk.chunk_id for hit in hits),
+                        model_name="curated-catalog",
                     )
+                elif use_manual and fallback:
+                    draft = fallback
                 else:
-                    draft = await self._react_engine.generate(model_request, token)
+                    try:
+                        with self._generation_guard.attempt():
+                            draft = await self._generate(model_request, token, on_token)
+                    except CircuitOpen as exc:
+                        raise ModelUnavailable("chat generation cooling down") from exc
                 token.checkpoint()
                 trace.finish(
-                    generation_step,
-                    StepStatus.SUCCEEDED,
-                    "ReAct engine produced a candidate draft",
+                    generation_step, StepStatus.SUCCEEDED,
+                    "budget-matched catalog rows" if bounded_selection and request.catalog_products
+                    else "filter care: verified drying rule" if filter_hit
+                    else "seasonal care: verified routine manual rows" if seasonal_care
+                    else "single-model overview from its manual" if overview
+                    else "exact manual rows selected during vector outage" if use_manual
+                    else "ReAct engine produced a candidate draft",
                 )
-            except ModelTimeout:
+            except (ModelTimeout, ModelUnavailable) as exc:
+                self._record_tool_executions(trace, exc.tool_executions)
+                timed_out = isinstance(exc, ModelTimeout)
+                code = ErrorCode.MODEL_TIMEOUT if timed_out else ErrorCode.MODEL_UNAVAILABLE
                 trace.finish(
-                    generation_step,
-                    StepStatus.TIMEOUT,
-                    "model timed out",
-                    ErrorCode.MODEL_TIMEOUT,
+                    generation_step, StepStatus.TIMEOUT if timed_out else StepStatus.FAILED,
+                    "generation circuit open" if isinstance(exc.__cause__, CircuitOpen)
+                    else ("model timed out" if timed_out else "model unavailable"), code,
                 )
-                state.transition(RunStatus.FAILED)
-                return self._failure_result(
-                    run_id,
-                    state,
-                    trace,
-                    retrieval,
-                    degraded,
-                    ErrorCode.MODEL_TIMEOUT,
-                )
-            except ModelUnavailable:
-                trace.finish(
-                    generation_step,
-                    StepStatus.FAILED,
-                    "model unavailable",
-                    ErrorCode.MODEL_UNAVAILABLE,
-                )
-                state.transition(RunStatus.FAILED)
-                return self._failure_result(
-                    run_id,
-                    state,
-                    trace,
-                    retrieval,
-                    degraded,
-                    ErrorCode.MODEL_UNAVAILABLE,
-                )
+                degraded.append("model")
+                token.checkpoint()
+                if fallback is None or exc.tool_executions:
+                    state.transition(RunStatus.FAILED)
+                    return self._failure_result(run_id, state, trace, retrieval, degraded, code)
+                draft = fallback
+                step = trace.start(StepType.GENERATION, "recovering from model outage")
+                trace.finish(step, StepStatus.SUCCEEDED, "exact manual rows selected")
 
             draft = replace(
                 draft,
@@ -919,16 +1292,19 @@ class AgentRuntime:
                     redact_internal_model_references(redact_local_source_paths(draft.content))
                 ),
             )
-            self._record_tool_steps(trace, draft)
+            self._record_tool_executions(trace, draft.tool_executions)
+            degraded.extend(call.tool_name for call in draft.tool_executions
+                            if call.outcome is not ToolOutcome.SUCCEEDED)
             catalog_recommendation = bool(
                 request.catalog_products
+                and not needs_manual
                 and is_catalog_recommendation_intent(request.user_text)
             )
             if draft.cited_chunk_ids:
                 citation_hits = context_hits
             else:
                 claim_evidence = select_claim_evidence(
-                    request.user_text,
+                    grounded_query,
                     draft.content,
                     context_hits,
                     limit=citation_limit,
@@ -952,7 +1328,7 @@ class AgentRuntime:
                 # the stricter claim-level path above.
                 if not citation_hits and not has_model_scoped_evidence:
                     citation_hits = select_citation_hits(
-                        request.user_text,
+                        grounded_query,
                         draft.content,
                         context_hits,
                         limit=citation_limit,
@@ -974,7 +1350,7 @@ class AgentRuntime:
                     has_evidence=bool(context_hits),
                     citations_valid=bool(citations) and validation.valid,
                     evidence_reliable=(
-                        evidence_assessment.supported and claim_binding_supported
+                        (evidence_assessment.supported or use_manual) and claim_binding_supported
                     ),
                     knowledge_boundary_unsupported=(
                         evidence_assessment.knowledge_boundary_unsupported
@@ -1009,7 +1385,9 @@ class AgentRuntime:
             ):
                 draft = replace(
                     draft,
-                    content=format_catalog_recommendations(request.catalog_products),
+                    content=format_catalog_recommendations(
+                        request.catalog_products, budget_max=budget_max, query=selection
+                    ),
                 )
                 citation_hits = catalog_hits[:citation_limit]
                 citations = self._citations.build(
@@ -1037,6 +1415,122 @@ class AgentRuntime:
                         tool_executions=draft.tool_executions,
                     )
                 )
+            if (
+                request.mode is ConversationMode.CHAT
+                and pet_fit_followup(request.user_text)
+                and len(pet_models := _requested_models(grounded_query)) == 1
+                and pet_models[0] in ("X9-OBSIDIAN", "X9-COMB")
+                and final_decision.action is PolicyAction.REFUSE
+                and final_decision.reasons
+                and all(reason.value == "low_confidence" for reason in final_decision.reasons)
+                and evidence_assessment.supported
+                and not (
+                    high_risk or sensitive_claim or warranty_claim or missing_required_fields
+                    or user_injection or retrieved_injection or retrieval.conflicting_sources
+                    or evidence_assessment.knowledge_boundary_unsupported
+                    or request.user_requested_human or draft.tool_executions
+                )
+            ):
+                pet_model = pet_models[0]
+                primary = pet_fit_evidence(pet_model, context_hits)
+                if primary:
+                    other = "X9-COMB" if pet_model == "X9-OBSIDIAN" else "X9-OBSIDIAN"
+                    secondary = pet_fit_evidence(other, retrieval.hits)
+                    if secondary is None:
+                        extra = await self._retrieve(
+                            f"{other} 宠物毛发 适用场景", trace, degraded
+                        )
+                        if (
+                            extra.confidence >= self._config.confidence_threshold
+                            and not extra.conflicting_sources
+                        ):
+                            secondary = pet_fit_evidence(other, extra.hits)
+                    if secondary and scan_retrieved_content((secondary,), self._detector):
+                        secondary = None
+                    selected_hits = (primary, secondary) if secondary else (primary,)
+                    fit_citations = self._citations.build(selected_hits, limit=len(selected_hits))
+                    fit_validation = self._citations.validate(
+                        fit_citations, [hit.chunk for hit in selected_hits]
+                    )
+                    fit_decision = self._policy.decide(
+                        PolicyInput(
+                            confidence=retrieval.confidence,
+                            has_evidence=True,
+                            citations_valid=len(fit_citations) == len(selected_hits) and fit_validation.valid,
+                            evidence_reliable=True,
+                        )
+                    )
+                    if fit_decision.action is PolicyAction.PUBLISH:
+                        draft = replace(draft, content=pet_fit_answer(pet_model, secondary is not None))
+                        citations = fit_citations
+                        final_decision = fit_decision
+            # A failed generated paraphrase does not imply that the selected
+            # manual lacks an answer. For a resolved product follow-up only,
+            # fall back to an exact, relevant source passage. Keep every
+            # existing safety/tool/conflict gate; never publish the bad draft.
+            if (
+                request.mode is ConversationMode.CHAT
+                and plan is not None
+                and len(plan.skills) <= 1
+                and grounded_query != request.user_text
+                and evidence_assessment.supported
+                and final_decision.action is PolicyAction.REFUSE
+                and final_decision.reasons
+                and all(reason.value == "low_confidence" for reason in final_decision.reasons)
+                and not draft.tool_executions
+            ):
+                extractive_hits = select_extractive_followup_hits(grounded_query, context_hits)
+                if extractive_hits:
+                    extractive_citations = self._citations.build(extractive_hits, limit=1)
+                    extractive_validation = self._citations.validate(
+                        extractive_citations, [hit.chunk for hit in extractive_hits]
+                    )
+                    extractive_decision = self._policy.decide(
+                        PolicyInput(
+                            confidence=retrieval.confidence,
+                            has_evidence=True,
+                            citations_valid=(
+                                bool(extractive_citations) and extractive_validation.valid
+                            ),
+                            evidence_reliable=True,
+                            knowledge_boundary_unsupported=evidence_assessment.knowledge_boundary_unsupported,
+                            high_risk=high_risk,
+                            safety_or_repair_claim=sensitive_claim,
+                            warranty_claim=warranty_claim,
+                            missing_required_fields=missing_required_fields,
+                            conflicting_sources=retrieval.conflicting_sources,
+                            prompt_injection=False,
+                            user_requested_human=request.user_requested_human,
+                        )
+                    )
+                    if extractive_decision.action is PolicyAction.PUBLISH:
+                        passage = extractive_hits[0].chunk.content
+                        if "正文：\n" in passage:
+                            passage = passage.split("正文：\n", 1)[1]
+                        passage = plan.scene_answer(extractive_hits[0]) or (
+                            f"{extractive_hits[0].chunk.metadata['model']} 使用说明：\n\n{passage}"
+                        )
+                        draft = replace(
+                            draft,
+                            content=format_user_visible_answer(
+                                redact_internal_model_references(redact_local_source_paths(passage))
+                            ),
+                        )
+                        citations = extractive_citations
+                        final_decision = extractive_decision
+            if (
+                budget_max is not None and final_decision.action is PolicyAction.PUBLISH
+                and is_catalog_recommendation_intent(selection)
+                and not set(_requested_models(draft.content)).issubset(
+                    p.model.upper() for p in request.catalog_products
+                )
+            ):
+                # A mixed support/selection answer may have used non-catalog evidence.
+                # Never emit a model or citation that cannot be checked against the cap.
+                final_decision = PolicyDecision(
+                    action=PolicyAction.REFUSE, reasons=(), confidence=0.0,
+                    public_content="暂时无法确认这些机型符合你的预算，请先核对目录参考价。",
+                )
             release = self._draft_gate.release(draft.content, final_decision)
             if final_decision.action is PolicyAction.WITHHOLD_FOR_REVIEW:
                 state.transition(RunStatus.NEEDS_REVIEW)
@@ -1051,7 +1545,14 @@ class AgentRuntime:
                 trace.finish(
                     policy_step,
                     StepStatus.SUCCEEDED,
-                    "candidate passed deterministic release policy",
+                    (
+                        "safe refusal selected: "
+                        + ",".join(reason.value for reason in final_decision.reasons)
+                        + f" evidence={evidence_assessment.reason}"
+                        + f" claim_binding={claim_binding_supported}"
+                        + f" citations_valid={bool(citations) and validation.valid}"
+                    ) if final_decision.action is PolicyAction.REFUSE
+                    else "candidate passed deterministic release policy",
                 )
             memory_warning = await self._extract_memory(request)
             review_id = str(uuid4()) if release.withheld else None
@@ -1060,7 +1561,7 @@ class AgentRuntime:
                 status=state.status,
                 public_content=release.public_content,
                 candidate_content=release.candidate_content,
-                citations=citations,
+                citations=() if final_decision.action is PolicyAction.REFUSE else citations,
                 trace=trace.snapshot(),
                 confidence=retrieval.confidence,
                 confidence_threshold=self._config.confidence_threshold,
@@ -1109,6 +1610,29 @@ class AgentRuntime:
             if "context_token" in locals():
                 reset_request_context(context_token)
 
+    async def _generate(
+        self, request: AgentModelRequest, token: CancellationToken, on_token: TokenSink | None
+    ) -> ModelDraft:
+        if on_token is not None and self.supports_token_streaming:
+            generate = self._react_engine.generate(request, token, on_token=on_token)
+        else:
+            generate = self._react_engine.generate(request, token)
+        task = asyncio.create_task(generate)
+        cancelled = asyncio.create_task(token.wait_cancelled())
+        try:
+            done, _ = await asyncio.wait(
+                {task, cancelled}, timeout=self._config.generation_timeout_seconds,
+                return_when=asyncio.FIRST_COMPLETED,
+            )
+            token.checkpoint()
+            if task not in done:
+                raise ModelTimeout("model deadline exceeded")
+            return task.result()
+        finally:
+            task.cancel()
+            cancelled.cancel()
+            await asyncio.gather(task, cancelled, return_exceptions=True)
+
     async def _prepare_memory(
         self,
         request: AgentRequest,
@@ -1151,22 +1675,25 @@ class AgentRuntime:
             "running vector and keyword retrieval with fusion",
         )
         try:
-            result = await self._retriever.retrieve(query)
+            async with asyncio.timeout(self._config.retrieval_timeout_seconds):
+                result = await self._retriever.retrieve(query)
             degraded.extend(result.degraded_dependencies)
             trace.finish(
                 step,
                 StepStatus.SUCCEEDED,
                 (
                     f"retrieval completed: hits={len(result.hits)}, "
-                    f"confidence={result.confidence:.3f}"
+                    f"confidence={result.confidence:.3f}, "
+                    f"degraded={','.join(result.degraded_dependencies) or 'none'}"
+                    + (f" intent={','.join(result.intent_topics)}" if result.intent_topics else "")
                 ),
             )
             return result
-        except RetrievalUnavailable:
+        except (RetrievalUnavailable, TimeoutError, ConnectionError) as exc:
             degraded.extend(("vector_store", "keyword_index"))
             trace.finish(
                 step,
-                StepStatus.FAILED,
+                StepStatus.TIMEOUT if isinstance(exc, TimeoutError) else StepStatus.FAILED,
                 "retrieval unavailable; applying no-evidence degradation",
                 ErrorCode.RETRIEVAL_FAILED,
             )
@@ -1193,6 +1720,12 @@ class AgentRuntime:
         degraded: list[str],
     ) -> AgentRunResult:
         step = trace.start(StepType.POLICY, "applying deterministic pre-generation policy")
+        if (decision.action is PolicyAction.REFUSE and not retrieval.hits
+                and "vector_store" in degraded and "keyword_index" in degraded):
+            decision = replace(
+                decision,
+                public_content="暂时无法查询产品资料，请稍后再试。你不需要重新提供已经说过的型号。",
+            )
         release = self._draft_gate.release(candidate, decision)
         if decision.action is PolicyAction.WITHHOLD_FOR_REVIEW:
             state.transition(RunStatus.NEEDS_REVIEW)
@@ -1207,7 +1740,8 @@ class AgentRuntime:
             trace.finish(
                 step,
                 StepStatus.SUCCEEDED,
-                "safe no-evidence refusal selected",
+                "safe no-evidence refusal selected: "
+                + ",".join(reason.value for reason in decision.reasons),
             )
         memory_warning = await self._extract_memory(request)
         review_id = str(uuid4()) if release.withheld else None
@@ -1250,36 +1784,11 @@ class AgentRuntime:
             # answer into an internal failure.
             return "memory_extraction_degraded"
 
-    def _record_tool_steps(self, trace: TraceRecorder, draft: ModelDraft) -> None:
-        self._record_tool_executions(trace, draft.tool_executions)
-
     def _record_tool_executions(
         self, trace: TraceRecorder, executions: Sequence[ToolExecution]
     ) -> None:
         for execution in executions:
-            step = trace.start(
-                StepType.TOOL,
-                f"tool {execution.tool_name} finished",
-            )
-            if execution.outcome is ToolOutcome.SUCCEEDED:
-                status = StepStatus.SUCCEEDED
-            elif execution.outcome is ToolOutcome.TIMEOUT:
-                status = StepStatus.TIMEOUT
-            elif execution.outcome is ToolOutcome.CANCELLED:
-                status = StepStatus.CANCELLED
-            else:
-                status = StepStatus.FAILED
-            trace.finish(
-                step,
-                status,
-                (
-                    f"tool={execution.tool_name}, "
-                    f"outcome={execution.outcome.value}, "
-                    f"attempts={execution.attempts}, "
-                    f"duration_ms={execution.duration_ms}"
-                ),
-                execution.error_code,
-            )
+            trace.record_tool(execution)
 
     def _failure_result(
         self,
@@ -1386,6 +1895,7 @@ def _with_catalog_evidence(
         hits=tuple(hits) + retrieval.hits,
         confidence=max(retrieval.confidence, 0.98),
         strategy=f"{retrieval.strategy}+catalog-mcp",
+        intent_topics=retrieval.intent_topics,
         degraded_dependencies=retrieval.degraded_dependencies,
         conflicting_sources=retrieval.conflicting_sources,
     )

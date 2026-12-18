@@ -7,14 +7,22 @@ import secrets
 from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
-from typing import Protocol
+from typing import Protocol, TypedDict
 from uuid import UUID, uuid4
 
+from backend.app.application.phone_crypto import PhoneProtector
 from backend.app.core.errors import AppError, conflict, not_found
 
 DEFAULT_AVATAR_URL = (
     "https://images.unsplash.com/photo-1534528741775-53994a69daeb?auto=format&fit=crop&w=160&q=80"
 )
+
+
+class PhoneFields(TypedDict):
+    phone_ciphertext: str
+    phone_lookup_digest: str
+    phone_key_version: str
+    phone_verified_at: datetime
 
 
 @dataclass(frozen=True, slots=True)
@@ -165,11 +173,11 @@ class IdentityService:
         password: str,
         nickname: str,
         phone: str | None = None,
-        phone_protector=None,
+        phone_protector: PhoneProtector | None = None,
     ) -> IdentityUser:
         _validate_password(password)
         normalized_username = username.strip().lower()
-        phone_fields: dict[str, object] = {}
+        phone_fields: PhoneFields | None = None
         if phone is not None:
             if phone_protector is None:
                 raise ValueError("phone_protector is required when binding an admin phone")
@@ -197,7 +205,10 @@ class IdentityService:
                     password_hash=self._hasher.hash(password),
                     role="admin",
                     created_at=self._clock(),
-                    **phone_fields,
+                    phone_ciphertext=phone_fields["phone_ciphertext"] if phone_fields else None,
+                    phone_lookup_digest=phone_fields["phone_lookup_digest"] if phone_fields else None,
+                    phone_key_version=phone_fields["phone_key_version"] if phone_fields else None,
+                    phone_verified_at=phone_fields["phone_verified_at"] if phone_fields else None,
                 )
             )
         if existing.role != "admin":
@@ -223,7 +234,7 @@ class IdentityService:
         self,
         *,
         phone: str,
-        phone_protector,
+        phone_protector: PhoneProtector,
         password: str,
         nickname: str,
         avatar_url: str | None = None,
@@ -253,14 +264,14 @@ class IdentityService:
             await save_consents(created.id, consent_versions, now)
         return await self._issue(created, now)
 
-    async def login_phone(self, *, phone: str, phone_protector, password: str) -> IssuedSession:
+    async def login_phone(self, *, phone: str, phone_protector: PhoneProtector, password: str) -> IssuedSession:
         user = await self._store.find_user_by_phone_digest(phone_protector.lookup_digest(phone))
         if user is None or not self._hasher.verify(password, user.password_hash):
             raise AppError("UNAUTHORIZED", "invalid phone or password", 401)
         return await self._issue(user, self._clock())
 
     async def reset_password(
-        self, *, phone: str, phone_protector, new_password: str
+        self, *, phone: str, phone_protector: PhoneProtector, new_password: str
     ) -> IdentityUser:
         _validate_password(new_password)
         user = await self._store.find_user_by_phone_digest(phone_protector.lookup_digest(phone))

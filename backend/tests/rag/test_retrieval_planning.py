@@ -9,6 +9,7 @@ from backend.app.rag.retrieval import HybridRetriever, IdentityReranker
 from backend.app.rag.retrieval_planning import (
     cohere_reranked_hits,
     ensure_explicit_model_coverage,
+    manual_search_hint,
     route_candidates,
     select_context_hits,
 )
@@ -133,6 +134,42 @@ def test_context_selector_prefers_requested_model_and_matching_section() -> None
 
     assert selected[0].chunk.metadata["heading"] == "组件与核心功能"
     assert all(hit.chunk.metadata["model"] == "S8-LUNA" for hit in selected)
+
+
+@pytest.mark.parametrize(
+    ("query", "chapter"),
+    [
+        ("S8-AIR 有哪些清洁能力？", "组件与功能"),
+        ("X9-EDGE 运行时有异响", "常见问题"),
+        ("M6-MINI 为什么频繁回充？", "电池与充电"),
+    ],
+)
+def test_support_topics_hint_the_matching_manual_section(query: str, chapter: str) -> None:
+    hint = manual_search_hint(query)
+    assert hint and chapter in hint
+
+
+@pytest.mark.parametrize("limit", [1, 4])
+def test_single_requested_model_survives_generic_guides_without_inventing_specs(limit: int) -> None:
+    from backend.app.rag.evidence import assess_evidence
+
+    manual = _product_hit(
+        0, model="S8-AIR", heading="型号定位", content="轻羽为小户型设计。", score=0.35
+    )
+    guides = tuple(
+        _product_hit(
+            i, model="通用", heading="产品对照", content="部分产品支持自动集尘。", score=0.9
+        )
+        for i in range(1, 6)
+    )
+    candidates = (manual, *guides)
+    selected = select_context_hits("轻羽支持自动集尘吗？", candidates, ordinary_limit=limit)
+    assert len(selected) == limit
+    assert manual in selected
+    assert all(hit in candidates for hit in selected)
+    boundary = assess_evidence("轻羽机身高度是多少毫米？", selected, confidence=0.95)
+    assert not boundary.supported and boundary.reason == "missing_explicit_parameter"
+    assert not select_context_hits("轻羽是什么型号", candidates, ordinary_limit=0)
 
 
 def test_context_selector_reserves_one_slot_for_each_explicit_model() -> None:

@@ -19,6 +19,11 @@ class RunExecution:
     retry_of_user_message_id: UUID | None = None
 
 
+class RedisCommands(Protocol):
+    async def eval(self, script: str, numkeys: int, *args: str | int) -> int: ...
+    async def delete(self, *keys: str) -> int: ...
+
+
 class RunExecutorPort(Protocol):
     """Seam owned by AI/RAG; platform only consumes typed event drafts."""
 

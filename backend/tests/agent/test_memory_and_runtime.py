@@ -27,6 +27,7 @@ from backend.app.agent.runtime import (
     AgentRuntime,
     answer_greeting_intent,
     answer_identity_intent,
+    answer_profile_intent,
     classify_meaningless_input,
     is_catalog_inventory_intent,
 )
@@ -94,6 +95,11 @@ class MemoryTests(unittest.IsolatedAsyncioTestCase):
         self.assertIsNone(_explicit_memory("我是小智"))
         self.assertIsNone(_explicit_memory("我叫什么名字？"))
         self.assertIsNone(_explicit_memory("我的名字是什么？"))
+        for question in (
+            "我是小明吗", "我是小明吗？", "我是小明？",
+            "我叫小明吗？", "我的名字是小明吗？",
+        ):
+            self.assertIsNone(_explicit_memory(question), question)
 
     async def test_window_summary_and_fact_source_are_separate(self) -> None:
         messages = tuple(
@@ -155,6 +161,13 @@ class MemoryTests(unittest.IsolatedAsyncioTestCase):
 
 
 class RuntimeTests(unittest.IsolatedAsyncioTestCase):
+    def test_identity_answer_never_echoes_question_as_name(self) -> None:
+        context = MemoryContext(facts=(
+            LongTermFact("bad", MemoryType.USER_FACT, "我的名字是小明吗", .9, "q"),
+            LongTermFact("good", MemoryType.USER_FACT, "我的名字是小晚", .9, "intro"),
+        ))
+        self.assertEqual(answer_profile_intent("我是谁", context), "记得，你之前告诉我你叫小晚。")
+
     def _request(self, text: str) -> AgentRequest:
         return AgentRequest(
             request_id="request-1",
@@ -276,6 +289,49 @@ class RuntimeTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("共有 6 款", result.public_content)
         for name in ("S8 皓月", "S8 Air", "X9 曜石", "X9 Edge", "M6 霞陶", "M6 Mini"):
             self.assertIn(name, result.public_content)
+        self.assertEqual(retriever.calls, 0)
+        self.assertEqual(engine.requests, [])
+
+    async def test_bare_series_comparison_uses_catalog_without_false_refusal(self) -> None:
+        engine = FakeReActEngine()
+        retriever = CountingRetriever(self._retrieval())
+        runtime = AgentRuntime(react_engine=engine, retriever=retriever)
+        products = (
+            CatalogProduct(
+                "s8-luna", "S8-LUNA", "S8 皓月", 2999,
+                ("静音运行", "自动集尘"), ("夜间清洁",),
+            ),
+            CatalogProduct(
+                "s8-air", "S8-AIR", "S8 Air", 1999,
+                ("轻薄机身", "基础扫拖"), ("小户型",),
+            ),
+            CatalogProduct(
+                "m6-terra", "M6-TERRA", "M6 霞陶", 2499,
+                ("可调水量", "木地板保护"), ("木地板",),
+            ),
+            CatalogProduct(
+                "m6-mini", "M6-MINI", "M6 Mini", 1599,
+                ("紧凑机身", "低噪扫拖"), ("单身公寓",),
+            ),
+        )
+
+        result = await runtime.execute(
+            AgentRequest(
+                request_id="request-series-comparison",
+                session_id="session-1",
+                subject_id="subject-1",
+                user_message_id="message-series-comparison",
+                user_text="请你比较m6和s8",
+                catalog_products=products,
+            )
+        )
+
+        self.assertEqual(result.status, RunStatus.COMPLETED)
+        self.assertEqual(result.retrieval_strategy, "catalog-series-comparison")
+        for name in ("S8 皓月", "S8 Air", "M6 霞陶", "M6 Mini"):
+            self.assertIn(name, result.public_content)
+        self.assertIn("怎么选", result.public_content)
+        self.assertNotIn("资料不足", result.public_content)
         self.assertEqual(retriever.calls, 0)
         self.assertEqual(engine.requests, [])
 
@@ -580,7 +636,11 @@ class RuntimeTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(result.public_content, "建议每次清扫后检查尘盒。")
         self.assertIsNone(result.candidate_content)
         self.assertTrue(result.citations)
-        self.assertEqual(len(result.trace), 4)
+        self.assertEqual(
+            [step.step_type.value for step in result.trace],
+            ["context", "retrieval", "reasoning", "generation", "policy"],
+        )
+        self.assertIn("topics=care", result.trace[2].summary)
 
     async def test_final_citation_is_selected_against_generated_answer(self) -> None:
         mapping = SearchHit(

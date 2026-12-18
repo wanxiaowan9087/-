@@ -1,7 +1,7 @@
 import { describe, expect, it } from 'vitest'
 import { featureGuide, products } from './product-catalog'
 import { robotModels } from './robotModels'
-import { catalogRecommendationCards, mergeProductRecommendations, productPresentations } from './product-recommendation-fallback'
+import { directAnswerProduct, catalogRecommendationCards, mergeProductRecommendations, productPresentations } from './product-recommendation-fallback'
 
 describe('mergeProductRecommendations', () => {
   it('hydrates historical answers that named canonical model codes before cards were persisted', () => {
@@ -93,5 +93,20 @@ describe('catalogRecommendationCards', () => {
       ...['s8-echo', 'x9-comb', 'm6-spot'].map(productId => ({ ...incoming, productId, imageKey: 'robot-' + productId })),
     ])).toEqual([])
     expect(catalogRecommendationCards([{ ...incoming, imageKey: null }])).toHaveLength(1)
+  })
+})
+
+
+describe('directAnswerProduct', () => {
+  it('anchors a direct COMB answer to its own trusted asset instead of a compare offer', () => {
+    expect(directAnswerProduct('X9-COMB呢', 'X9-COMB（梳影）是一款干扫机器人。还是想对比它和 X9-EDGE 吗？'))
+      .toMatchObject({ id: 'x9-comb', image: '/models/posters/x9-comb.png', modelUrl: '/models/x9-comb.glb' })
+  })
+
+  it('does not turn comparison, recommendation or an unrelated answer into a direct card', () => {
+    const answer = 'X9-COMB（梳影）是一款干扫机器人。'
+    expect(directAnswerProduct('对比 X9-COMB 和 X9-EDGE', answer)).toBeUndefined()
+    expect(directAnswerProduct('推荐 X9-COMB 还是别的？', answer)).toBeUndefined()
+    expect(directAnswerProduct('X9-COMB 呢', '想了解 X9-COMB 吗？')).toBeUndefined()
   })
 })

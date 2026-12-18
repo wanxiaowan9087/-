@@ -6,6 +6,7 @@ from typing import Any
 
 import httpx
 
+from backend.app.core.circuit_breaker import CircuitBreaker
 from backend.app.rag.models import SearchHit
 
 DASHSCOPE_RERANK_ENDPOINT = (
@@ -30,6 +31,7 @@ class DashScopeReranker:
         endpoint: str = DASHSCOPE_RERANK_ENDPOINT,
     ) -> None:
         self._client = client
+        self._guard = CircuitBreaker("cloud_rerank", failures=(httpx.TransportError,))
         self._api_key = api_key
         self._model = model
         self._endpoint = endpoint
@@ -43,21 +45,22 @@ class DashScopeReranker:
         if not hits or limit < 1:
             return ()
         top_n = min(limit, len(hits))
-        response = await self._client.post(
-            self._endpoint,
-            headers={"Authorization": f"Bearer {self._api_key}"},
-            json={
-                "model": self._model,
-                "input": {
-                    "query": query,
-                    "documents": [hit.chunk.content for hit in hits],
+        with self._guard.attempt():
+            response = await self._client.post(
+                self._endpoint,
+                headers={"Authorization": f"Bearer {self._api_key}"},
+                json={
+                    "model": self._model,
+                    "input": {
+                        "query": query,
+                        "documents": [hit.chunk.content for hit in hits],
+                    },
+                    "parameters": {
+                        "top_n": top_n,
+                        "return_documents": True,
+                    },
                 },
-                "parameters": {
-                    "top_n": top_n,
-                    "return_documents": True,
-                },
-            },
-        )
+            )
         response.raise_for_status()
         try:
             payload: Any = response.json()

@@ -10,9 +10,10 @@ from typing import Any
 from uuid import UUID, uuid4
 
 from backend.app.core.errors import AppError, conflict, not_found
+from backend.app.core.model_usage import ModelUsage, sum_reported_tokens
 from backend.app.domain.records import (
-    FeedbackRecord,
     ExternalIdentityMappingRecord,
+    FeedbackRecord,
     IdempotencyRecord,
     MemoryRecord,
     MessageRecord,
@@ -25,6 +26,7 @@ from backend.app.domain.records import (
     UsageEventRecord,
     UserSummarySnapshotRecord,
 )
+from backend.app.schemas.model_usage import ModelUsageRow
 
 
 class MemoryPlatformRepository:
@@ -38,6 +40,7 @@ class MemoryPlatformRepository:
         self.memories: dict[UUID, MemoryRecord] = {}
         self.reviews: dict[UUID, ReviewRecord] = {}
         self.feedback: dict[UUID, FeedbackRecord] = {}
+        self.model_usage: dict[UUID, ModelUsage] = {}
         self.usage_events: dict[UUID, UsageEventRecord] = {}
         self.summary_jobs: dict[UUID, SummaryUpdateJobRecord] = {}
         self.summary_snapshots: dict[UUID, UserSummarySnapshotRecord] = {}
@@ -58,6 +61,7 @@ class MemoryPlatformRepository:
                     self.reviews,
                     self.feedback,
                     self.usage_events,
+                    self.model_usage,
                     self.summary_jobs,
                     self.summary_snapshots,
                     self.idempotency,
@@ -76,6 +80,7 @@ class MemoryPlatformRepository:
                     self.reviews,
                     self.feedback,
                     self.usage_events,
+                    self.model_usage,
                     self.summary_jobs,
                     self.summary_snapshots,
                     self.idempotency,
@@ -148,11 +153,15 @@ class MemoryPlatformRepository:
     async def resolve_external_user_id(self, platform_user_id: str) -> str | None:
         return getattr(self, "external_identity_mappings", {}).get(platform_user_id)
 
-    async def upsert_external_identity_mapping(self, platform_user_id: UUID, external_user_id: str, created_by: UUID, now: datetime) -> ExternalIdentityMappingRecord:
+    async def upsert_external_identity_mapping(
+        self, platform_user_id: UUID, external_user_id: str, created_by: UUID, now: datetime
+    ) -> ExternalIdentityMappingRecord:
         if not hasattr(self, "external_identity_mappings"):
             self.external_identity_mappings = {}
         self.external_identity_mappings[str(platform_user_id)] = external_user_id
-        return ExternalIdentityMappingRecord(platform_user_id, external_user_id, created_by, now, now, True)
+        return ExternalIdentityMappingRecord(
+            platform_user_id, external_user_id, created_by, now, now, True
+        )
 
     async def list_sessions(
         self, owner_id: str, *, limit: int, after: tuple[datetime | None, UUID] | None
@@ -207,16 +216,30 @@ class MemoryPlatformRepository:
             if item.owner_id == owner_id and item.session_id == session_id
         }
         for collection, identifiers in (
-            (self.feedback, {item.id for item in self.feedback.values() if item.message_id in message_ids}),
-            (self.memories, {item.id for item in self.memories.values() if item.source_message_id in message_ids}),
+            (
+                self.feedback,
+                {item.id for item in self.feedback.values() if item.message_id in message_ids},
+            ),
+            (
+                self.memories,
+                {
+                    item.id for item in self.memories.values()
+                    if item.source_message_id in message_ids
+                },
+            ),
             (self.reviews, review_ids),
             (self.runs, run_ids),
             (self.messages, message_ids),
-            (self.summary_jobs, {item.id for item in self.summary_jobs.values() if item.session_id == session_id}),
+            (
+                self.summary_jobs,
+                {item.id for item in self.summary_jobs.values() if item.session_id == session_id},
+            ),
         ):
             for identifier in identifiers:
                 collection.pop(identifier, None)
-        self.review_audits = [item for item in self.review_audits if item.review_id not in review_ids]
+        self.review_audits = [
+            item for item in self.review_audits if item.review_id not in review_ids
+        ]
         self.idempotency = {
             key: item
             for key, item in self.idempotency.items()
@@ -427,12 +450,38 @@ class MemoryPlatformRepository:
             raise conflict("first stream sequence must be one")
         events.append(event)
 
+    async def record_model_usage(self, observations: tuple[ModelUsage, ...]) -> None:
+        self.model_usage.update((o.id, o) for o in observations)
+
+    async def summarize_model_usage(
+        self, *, since: datetime, until: datetime
+    ) -> list[ModelUsageRow]:
+        grouped: dict[str | None, list[ModelUsage]] = {}
+        for row in self.model_usage.values():
+            if since <= row.occurred_at < until:
+                grouped.setdefault(row.model, []).append(row)
+        result = []
+        for model, calls in grouped.items():
+            result.append(ModelUsageRow(
+                model=model, calls=len(calls),
+                incomplete_calls=sum(
+                    None in (c.input_tokens, c.output_tokens, c.total_tokens) for c in calls
+                ),
+                input_tokens=sum_reported_tokens(call.input_tokens for call in calls),
+                output_tokens=sum_reported_tokens(call.output_tokens for call in calls),
+                total_tokens=sum_reported_tokens(call.total_tokens for call in calls),
+            ))
+        return result
+
     async def list_events(self, run_id: UUID, after_sequence: int) -> list[StreamEventRecord]:
         return [item for item in self.events.get(run_id, []) if item.sequence > after_sequence]
 
     async def get_run(self, owner_id: str, run_id: UUID) -> RunRecord | None:
         item = self.runs.get(run_id)
         return item if item and item.owner_id == owner_id else None
+
+    async def list_active_runs(self, *, limit: int) -> list[RunRecord]:
+        return [run for run in self.runs.values() if run.status in {"queued", "running"}][:limit]
 
     async def update_run(
         self,
@@ -485,7 +534,10 @@ class MemoryPlatformRepository:
         now: datetime,
     ) -> SummaryUpdateJobRecord:
         existing = next(
-            (item for item in self.summary_jobs.values() if item.trigger_message_id == trigger_message_id),
+            (
+                item for item in self.summary_jobs.values()
+                if item.trigger_message_id == trigger_message_id
+            ),
             None,
         )
         if existing is not None:
@@ -528,10 +580,17 @@ class MemoryPlatformRepository:
         job = self.summary_jobs.get(job_id)
         if job is None or job.status != "running":
             return None
-        active = [item for item in self.summary_snapshots.values() if item.owner_id == job.owner_id and item.status == "active"]
+        active = [
+            item for item in self.summary_snapshots.values()
+            if item.owner_id == job.owner_id and item.status == "active"
+        ]
         for item in active:
             item.status = "superseded"
-        version = max((item.version for item in self.summary_snapshots.values() if item.owner_id == job.owner_id), default=0) + 1
+        version = max(
+            (item.version for item in self.summary_snapshots.values()
+             if item.owner_id == job.owner_id),
+            default=0,
+        ) + 1
         snapshot = UserSummarySnapshotRecord(
             uuid4(), job.owner_id, version, "active", copy.deepcopy(summary), display_summary,
             data_through_at, now, generator_version,
@@ -662,7 +721,10 @@ class MemoryPlatformRepository:
                 del self.usage_events[event_id]
                 deleted["events"] += 1
         for job_id, job in list(self.summary_jobs.items()):
-            if job.status in {"completed", "failed"} and job.completed_at and job.completed_at < fourteen_days:
+            if (
+                job.status in {"completed", "failed"}
+                and job.completed_at and job.completed_at < fourteen_days
+            ):
                 del self.summary_jobs[job_id]
                 deleted["jobs"] += 1
         for memory_id, memory in list(self.memories.items()):
@@ -672,7 +734,7 @@ class MemoryPlatformRepository:
         by_owner: dict[str, list[UserSummarySnapshotRecord]] = {}
         for snapshot in self.summary_snapshots.values():
             by_owner.setdefault(snapshot.owner_id, []).append(snapshot)
-        for owner_id, snapshots in by_owner.items():
+        for snapshots in by_owner.values():
             snapshots.sort(key=lambda item: (item.generated_at, item.id), reverse=True)
             for snapshot in snapshots[12:]:
                 if snapshot.status != "active":
@@ -717,6 +779,31 @@ class MemoryPlatformRepository:
         record = FeedbackRecord(uuid4(), message_id, owner_id, rating, reason, comment, now)
         self.feedback[record.id] = record
         return record
+
+    async def has_memory_source(self, owner_id: str, message_id: UUID) -> bool:
+        return any(
+            item.owner_id == owner_id and item.source_message_id == message_id
+            for item in self.memories.values()
+        )
+
+    async def list_memory_overrides(
+        self, owner_id: str, *, since: datetime, limit: int
+    ) -> list[tuple[MemoryRecord, str | None]]:
+        """Internal replay guards only. Never return removed content in list_memories."""
+        rows = [
+            m for m in self.memories.values()
+            if m.owner_id == owner_id and m.updated_at >= since
+            and (m.status != "active" or m.corrected_from_version is not None)
+        ]
+        rows.sort(key=lambda m: (m.updated_at, m.id), reverse=True)
+        result: list[tuple[MemoryRecord, str | None]] = []
+        for row in rows[:limit]:
+            source = (
+                await self.get_message(owner_id, row.source_message_id)
+                if row.corrected_from_version is not None else None
+            )
+            result.append((row, source.content if source and source.role == "user" else None))
+        return result
 
     async def list_memories(
         self,

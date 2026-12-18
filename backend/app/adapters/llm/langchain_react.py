@@ -2,7 +2,7 @@ from __future__ import annotations
 
 from collections.abc import Mapping
 from dataclasses import MISSING, fields, is_dataclass
-from typing import Any, cast, get_type_hints
+from typing import TYPE_CHECKING, Any, cast, get_type_hints
 
 from ...agent.contracts import (
     AgentModelRequest,
@@ -11,10 +11,15 @@ from ...agent.contracts import (
     ToolExecution,
     ToolOutcome,
 )
+from ...agent.customer_skills import plan_support
 from ...agent.ports import ModelTimeout, ModelUnavailable, TokenSink
 from ...agent.tooling import CancellationToken, ToolExecutor
+from ...core.model_usage import current_model_usage, metered_invoke
 from ...rag.models import RetrievalResult
 from ...rag.security import render_untrusted_context
+
+if TYPE_CHECKING:
+    from langchain_core.runnables import RunnableConfig
 
 
 class LangChainEvidencePolisher:
@@ -46,7 +51,7 @@ class LangChainEvidencePolisher:
             f"用户问题：{query}\n\n"
             f"参考资料：\n{evidence}"
         )
-        response = await self._model.ainvoke(prompt)
+        response = await metered_invoke(self._model, prompt, "evidence")
         content = _message_content(getattr(response, "content", response)).strip()
         if not content:
             raise ValueError("evidence polisher returned empty content")
@@ -99,6 +104,11 @@ class LangChainReActEngine:
             if request.mode is ConversationMode.REPORT
             else self._chat_system_prompt
         )
+        if request.mode is ConversationMode.CHAT:
+            plan = plan_support(
+                request.resolved_user_text or request.user_text, request.intent_topics
+            )
+            prompt = f"{prompt}\n\n{plan.system_rules}"
         agent = create_agent(
             model=self._model,
             system_prompt=prompt,
@@ -111,11 +121,18 @@ class LangChainReActEngine:
             }
         ]
         content_parts: list[str] = []
+        usage = current_model_usage.get()
+        config: RunnableConfig | None = None
+        if usage is not None:
+            from .model_usage_callback import ModelUsageCallback
+
+            config = {"callbacks": [ModelUsageCallback(usage, self._model_name)]}
         try:
             async for message_chunk, _metadata in agent.astream(
                 cast(Any, {"messages": messages}),
                 context=cast(Any, {"run_id": request.run_id, "mode": request.mode.value}),
                 stream_mode="messages",
+                config=config,
             ):
                 if cancellation is not None:
                     cancellation.checkpoint()
@@ -138,14 +155,20 @@ class LangChainReActEngine:
                 if on_token is not None and not critical_tool_failed:
                     await on_token(content)
         except TimeoutError as error:
-            raise ModelTimeout("model execution timed out") from error
+            timeout = ModelTimeout("model execution timed out")
+            timeout.tool_executions = tuple(executions)
+            raise timeout from error
         except Exception as error:
-            raise ModelUnavailable("model execution failed") from error
+            unavailable = ModelUnavailable("model execution failed")
+            unavailable.tool_executions = tuple(executions)
+            raise unavailable from error
         if cancellation is not None:
             cancellation.checkpoint()
         content = "".join(content_parts)
         if not content.strip():
-            raise ModelUnavailable("model stream returned no answer content")
+            empty = ModelUnavailable("model stream returned no answer content")
+            empty.tool_executions = tuple(executions)
+            raise empty
         return ModelDraft(
             content=content,
             tool_executions=tuple(executions),
@@ -263,17 +286,33 @@ def _model_input(request: AgentModelRequest) -> str:
             "start_at": request.report_scope.start_at.isoformat(),
             "end_at": request.report_scope.end_at.isoformat(),
         }
+    contextual_followup = bool(
+        request.resolved_user_text and request.resolved_user_text != request.user_text
+    )
+    # Once the referent has been resolved, old assistant prose is unnecessary
+    # for generation and can contaminate the answer with previous mistakes.
+    # Preserve stored history; narrow only this model call's input.
+    history = request.short_term_messages[-8:]
+    if contextual_followup and request.mode is ConversationMode.CHAT:
+        history = [message for message in history if message.role == "user"]
+        summary = "本轮已明确追问范围，历史摘要不作为产品依据。"
+    else:
+        summary = request.conversation_summary or "无"
     window = "\n".join(
         f"{message.role}: {' '.join(message.content.split())[:800]}"
-        for message in request.short_term_messages[-8:]
+        for message in history
     )
+    scope = f"本轮作答范围：{request.resolved_user_text}\n" if contextual_followup else ""
     return (
-        f"用户问题：{request.user_text}\n"
-        f"会话摘要：{request.conversation_summary or '无'}\n"
+        f"用户问题：{request.user_text}\n{scope}"
+        "以下会话历史仅用于理解指代和用户需求，不能作为产品事实证据；"
+        "历史助手回答即使措辞确定，也须用本轮原始检索证据重新核对。\n"
+        f"会话摘要：{summary}\n"
         f"短期窗口：{window or '无'}\n"
         f"长期事实（只作上下文）：{facts}\n"
         f"报告范围（仅报告模式有效）：{report_scope}\n"
         f"强制报告数据（仅报告模式有效）：{request.report_context or '无'}\n"
+        "以下为本轮问题范围及参考证据。产品事实仅以其中原始检索资料为准：\n"
         f"{request.rendered_context}"
     )
 

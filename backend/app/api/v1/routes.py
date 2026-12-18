@@ -4,7 +4,7 @@ from datetime import UTC, datetime
 from typing import Annotated, Any, Literal
 from uuid import UUID
 
-from fastapi import APIRouter, Body, Depends, Header, Query, Request
+from fastapi import APIRouter, Body, Depends, Header, Query, Request, Response
 from fastapi.responses import JSONResponse, StreamingResponse
 
 from backend.app.api.dependencies import (
@@ -27,6 +27,7 @@ from backend.app.core.errors import AppError
 from backend.app.core.security import Principal, get_principal, require_admin, require_reviewer
 from backend.app.schemas.common import Envelope, ErrorEnvelope, Page
 from backend.app.schemas.events import SseEventSchema
+from backend.app.schemas.model_usage import ModelUsageDashboard
 from backend.app.schemas.resources import (
     AuthSession,
     AuthUser,
@@ -120,6 +121,22 @@ def auth_session(grant: IssuedSession) -> AuthSession:
         expires_at=grant.expires_at,
         user=auth_user(grant.user),
     )
+
+
+@router.get(
+    "/admin/model-usage",
+    response_model=Envelope[ModelUsageDashboard],
+    responses=error_responses(401, 403, 422, 500),
+    tags=["Administration"],
+)
+async def model_usage_dashboard(
+    response: Response,
+    days: Annotated[int, Query(ge=1, le=90)] = 7,
+    _: Principal = Depends(require_admin),
+    service: PlatformService = Depends(get_service),
+) -> Envelope[ModelUsageDashboard]:
+    response.headers["Cache-Control"] = "private, no-store"
+    return await service.get_model_usage_dashboard(days)
 
 
 @router.post(

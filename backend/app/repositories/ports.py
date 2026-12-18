@@ -5,6 +5,8 @@ from datetime import datetime
 from typing import Any, Protocol
 from uuid import UUID
 
+from backend.app.core.model_usage import ModelUsage
+from backend.app.schemas.model_usage import ModelUsageRow
 from backend.app.domain.records import (
     FeedbackRecord,
     IdempotencyRecord,
@@ -21,6 +23,12 @@ from backend.app.domain.records import (
 
 
 class PlatformTransaction(Protocol):
+    async def record_model_usage(self, observations: tuple[ModelUsage, ...]) -> None: ...
+
+    async def summarize_model_usage(
+        self, *, since: datetime, until: datetime
+    ) -> list[ModelUsageRow]: ...
+
     async def claim_idempotency(
         self,
         *,
@@ -104,6 +112,8 @@ class PlatformTransaction(Protocol):
     async def list_events(self, run_id: UUID, after_sequence: int) -> list[StreamEventRecord]: ...
 
     async def get_run(self, owner_id: str, run_id: UUID) -> RunRecord | None: ...
+
+    async def list_active_runs(self, *, limit: int) -> list[RunRecord]: ...
 
     async def update_run(
         self,
@@ -196,6 +206,12 @@ class PlatformTransaction(Protocol):
         comment: str | None,
         now: datetime,
     ) -> FeedbackRecord: ...
+
+    async def has_memory_source(self, owner_id: str, message_id: UUID) -> bool: ...
+
+    async def list_memory_overrides(
+        self, owner_id: str, *, since: datetime, limit: int
+    ) -> list[tuple[MemoryRecord, str | None]]: ...
 
     async def list_memories(
         self,

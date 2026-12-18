@@ -2,7 +2,7 @@ from __future__ import annotations
 
 from collections.abc import Callable
 from dataclasses import replace
-from datetime import datetime
+from datetime import datetime, timedelta
 from time import monotonic
 
 from .contracts import (
@@ -10,6 +10,8 @@ from .contracts import (
     RunStatus,
     StepStatus,
     StepType,
+    ToolExecution,
+    ToolOutcome,
     TraceStep,
     utc_now,
 )
@@ -25,9 +27,7 @@ _ALLOWED_TRANSITIONS: dict[RunStatus, frozenset[RunStatus]] = {
             RunStatus.FAILED,
         }
     ),
-    RunStatus.NEEDS_REVIEW: frozenset(
-        {RunStatus.COMPLETED, RunStatus.REJECTED}
-    ),
+    RunStatus.NEEDS_REVIEW: frozenset({RunStatus.COMPLETED, RunStatus.REJECTED}),
     RunStatus.COMPLETED: frozenset(),
     RunStatus.CANCELLED: frozenset(),
     RunStatus.FAILED: frozenset(),
@@ -49,9 +49,7 @@ class RunStateMachine:
 
     def transition(self, target: RunStatus) -> RunStatus:
         if target not in _ALLOWED_TRANSITIONS[self._status]:
-            raise InvalidRunTransition(
-                f"cannot transition run from {self._status} to {target}"
-            )
+            raise InvalidRunTransition(f"cannot transition run from {self._status} to {target}")
         self._status = target
         return target
 
@@ -99,9 +97,7 @@ class TraceRecorder:
         if current.status is not StepStatus.STARTED:
             raise ValueError("trace step is already terminal")
         ended_at = self._clock()
-        duration_ms = max(
-            0, round((self._timer() - self._timers.pop(sequence)) * 1000)
-        )
+        duration_ms = max(0, round((self._timer() - self._timers.pop(sequence)) * 1000))
         finished = replace(
             current,
             status=status,
@@ -112,6 +108,31 @@ class TraceRecorder:
         )
         self._steps[sequence - 1] = finished
         return finished
+
+    def record_tool(self, execution: ToolExecution) -> None:
+        status = {
+            ToolOutcome.SUCCEEDED: StepStatus.SUCCEEDED,
+            ToolOutcome.TIMEOUT: StepStatus.TIMEOUT,
+            ToolOutcome.CANCELLED: StepStatus.CANCELLED,
+            ToolOutcome.FAILED: StepStatus.FAILED,
+        }[execution.outcome]
+        end = execution.finished_at or self._clock()
+        self._steps.append(
+            TraceStep(
+                sequence=len(self._steps) + 1,
+                step_type=StepType.TOOL,
+                status=status,
+                started_at=end - timedelta(milliseconds=execution.duration_ms),
+                ended_at=end,
+                duration_ms=execution.duration_ms,
+                error_code=execution.error_code,
+                summary=redact_text(
+                    f"tool={execution.tool_name}, outcome={execution.outcome.value}, "
+                    f"attempts={execution.attempts}, duration_ms={execution.duration_ms}, "
+                    f"call_id={execution.tool_call_id}"
+                )[:1000],
+            )
+        )
 
     def cancel_open_steps(self) -> None:
         for step in tuple(self._steps):

@@ -2,7 +2,7 @@ import { expect, test } from '@playwright/test'
 
 const models = [
   ['s8', 's8-echo', 'S8 回声', '凸面启停键', '半月座仅充电'],
-  ['x9', 'x9-comb', 'X9 梳影', '分段胶刷', '可从底部查看分段胶刷和端盖'],
+  ['x9', 'x9-comb', 'X9 梳影', '分段胶刷', '启盖和取刷须先确认对应版本的操作说明'],
   ['m6', 'm6-spot', 'M6 方糖', '方形点扫键', '底部没有主滚刷'],
 ] as const
 const user = { id: 'showroom', username: 'showroom', nickname: '功能验证', role: 'user', avatar_url: 'data:image/svg+xml,%3Csvg xmlns=%22http://www.w3.org/2000/svg%22/%3E' }
@@ -49,6 +49,20 @@ test('all nine models share their actual series; new showcase routes do not cont
     await expect(details).not.toContainText(/概念样机|未上市|[¥￥㎡]|平方米|保修/)
     await expect(details).toContainText('项目目录参考')
     await expect(details.getByRole('heading', { name: feature })).toBeVisible()
+    await expect(details.locator('.facts > div')).toHaveCount(3)
+    await expect(details.locator('.feature img')).toHaveCount(3)
+    await expect(details.locator('.specs')).toContainText('设计目标')
+    const photos = details.locator('.feature img, .check img')
+    for (const photo of await photos.all()) {
+      expect(await photo.evaluate(async (img: HTMLImageElement) => {
+        img.loading = 'eager'
+        await img.decode()
+        return img.currentSrc
+      })).toContain('/models/details/' + sku + '-')
+    }
+    await details.locator('.feature button').first().click()
+    await expect(details.locator('.still img')).toHaveAttribute('src', (await photos.first().getAttribute('src'))!)
+    await details.getByRole('button', { name: '返回产品图' }).click()
     const standIn = details.getByRole('img', { name: name + ' 产品图' })
     await expect(standIn).toHaveAttribute('src', '/models/posters/' + sku + '.png')
     expect(await standIn.evaluate((img: HTMLImageElement) => img.decode().then(() => img.naturalWidth))).toBeGreaterThan(150)

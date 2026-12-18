@@ -13,8 +13,11 @@ from uuid import UUID, uuid4
 from pydantic import TypeAdapter, ValidationError
 
 from backend.app.application.ports import RunExecution, RunExecutorPort
+from backend.app.application.run_recovery import fail_interrupted_run
+from backend.app.application.run_telemetry import RunMetrics, RunTelemetryPort
 from backend.app.application.security_rate_limit import rate_limited
 from backend.app.core.context import bind_context
+from backend.app.core.model_usage import ModelUsageScope, current_model_usage
 from backend.app.domain.records import StreamEventRecord
 from backend.app.repositories.ports import PlatformRepository
 from backend.app.schemas.events import SseEvent
@@ -54,6 +57,7 @@ class RunCoordinator:
         *,
         max_concurrent_runs: int = 4,
         max_concurrent_runs_per_user: int = 1,
+        telemetry: RunTelemetryPort | None = None,
     ) -> None:
         self._repository = repository
         self._executor = executor
@@ -63,6 +67,8 @@ class RunCoordinator:
         self._owners: dict[UUID, str] = {}
         self._reservations: dict[UUID, str] = {}
         self._guard = asyncio.Lock()
+        self._closing = False
+        self._telemetry = telemetry
 
     def _prune_finished(self) -> None:
         for run_id, task in list(self._tasks.items()):
@@ -73,6 +79,8 @@ class RunCoordinator:
     async def reserve(self, subject_id: str) -> UUID:
         """Reserve bounded local capacity before a new chat Run is persisted."""
         async with self._guard:
+            if self._closing:
+                raise rate_limited(10)
             self._prune_finished()
             active_subject_runs = sum(owner == subject_id for owner in self._owners.values())
             reserved_subject_runs = sum(
@@ -94,6 +102,8 @@ class RunCoordinator:
         self, execution: RunExecution, reservation_id: UUID | None = None
     ) -> None:
         async with self._guard:
+            if self._closing:
+                raise rate_limited(10)
             if reservation_id is not None:
                 owner = self._reservations.pop(reservation_id, None)
                 if owner != execution.subject_id:
@@ -109,22 +119,31 @@ class RunCoordinator:
         tokens = bind_context(
             execution.request_id, str(execution.session_id), str(execution.run_id)
         )
+        usage = ModelUsageScope()
+        usage_token = current_model_usage.set(usage)
         content_parts: list[str] = []
         product_recommendations: list[dict[str, object]] = []
         stream_started = monotonic()
         persisted_events = 0
         completed_outcome: str | None = None
         terminal_event_received = False
+        metrics = RunMetrics(execution)
+        started = None
+        stream = None
         try:
             async with self._repository.transaction() as tx:
-                await tx.update_run(
+                started = await tx.update_run(
                     execution.run_id,
                     expected_statuses={"queued"},
                     status="running",
                     now=datetime.now(UTC),
                 )
                 sequence = len(await tx.list_events(execution.run_id, 0))
-            async for event_type, payload in self._executor.stream(execution):
+                if started is None:
+                    # Replaying a finished Run must never invoke its tools again.
+                    return
+            stream = self._executor.stream(execution)
+            async for event_type, payload in stream:
                 now = datetime.now(UTC)
                 async with self._repository.transaction() as tx:
                     run = await tx.get_run(execution.subject_id, execution.run_id)
@@ -134,6 +153,8 @@ class RunCoordinator:
                         "failed",
                         "rejected",
                     }:
+                        if run is not None:
+                            metrics.outcome = run.status
                         return
                     sequence += 1
                     event = {
@@ -146,6 +167,7 @@ class RunCoordinator:
                         "payload": payload,
                     }
                     event_adapter.validate_python(event)
+                    metrics.observe(event_type, payload)
                     await tx.add_event(StreamEventRecord(execution.run_id, sequence, event, now))
                     persisted_events += 1
                     if event_type == "delta":
@@ -221,11 +243,22 @@ class RunCoordinator:
                         if outcome == "completed":
                             completed_outcome = outcome
                     elif event_type == "error":
+                        take = getattr(self._executor, "get_outcome", None)
+                        failed = await take(execution.run_id) if callable(take) else None
+                        details = {}
+                        if failed is not None:
+                            details = dict(
+                                model=failed.model_name,
+                                retrieval_strategy=failed.retrieval_strategy,
+                                confidence_threshold=failed.confidence_threshold,
+                                steps=[_jsonable(step) for step in failed.trace],
+                            )
                         await tx.update_run(
                             execution.run_id,
                             expected_statuses={"queued", "running"},
                             status="failed",
                             now=now,
+                            **details,
                         )
                     if event_type in {"done", "error"}:
                         terminal_event_received = True
@@ -259,7 +292,13 @@ class RunCoordinator:
                     },
                 )
             return
+        except asyncio.CancelledError:
+            metrics.outcome = "interrupted"
+            async with self._repository.transaction() as tx:
+                await fail_interrupted_run(tx, execution.run_id, request_id=execution.request_id)
+            raise
         except (Exception, ValidationError):
+            metrics.outcome = "failed"
             logger.exception(
                 "agent run execution failed",
                 extra={
@@ -295,19 +334,51 @@ class RunCoordinator:
                     now=now,
                 )
         finally:
+            close = getattr(stream, "aclose", None)
+            if callable(close):
+                try:
+                    await close()
+                except Exception:
+                    logger.warning("executor stream finalization failed")
+            if started is not None and not terminal_event_received:
+                take = getattr(self._executor, "get_outcome", None)
+                if callable(take):
+                    await take(execution.run_id)
+            if started is not None and self._telemetry is not None:
+                try:
+                    self._telemetry.submit(metrics)
+                except Exception:
+                    logger.warning("run telemetry submission failed")
+            current_model_usage.reset(usage_token)
             tokens.reset()
+            if usage.calls:
+                try:
+                    async with self._repository.transaction() as tx:
+                        await tx.record_model_usage(tuple(usage.calls.values()))
+                except Exception:
+                    # Usage persistence is isolated from chat and contains no customer text.
+                    logger.warning("model usage persistence unavailable")
 
     async def cancel(self, run_id: UUID) -> None:
         await self._executor.request_cancel(run_id)
 
     async def close(self) -> None:
-        tasks = list(self._tasks.values())
+        async with self._guard:
+            self._closing = True
+            tasks = list(self._tasks.values())
+            # Also cover tasks cancelled before their coroutine first executes.
+            owned_runs = list(self._owners)
         for task in tasks:
             if not task.done():
                 task.cancel()
         if tasks:
             await asyncio.gather(*tasks, return_exceptions=True)
+        for run_id in owned_runs:
+            async with self._repository.transaction() as tx:
+                await fail_interrupted_run(tx, run_id, request_id="shutdown")
         self._tasks.clear()
         self._owners.clear()
         self._reservations.clear()
         await self._executor.close()
+        if self._telemetry is not None:
+            await self._telemetry.close()

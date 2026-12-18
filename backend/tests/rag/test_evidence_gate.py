@@ -1,6 +1,9 @@
 from __future__ import annotations
 
+from dataclasses import replace
 from uuid import NAMESPACE_URL, uuid5
+
+import pytest
 
 from backend.app.rag.evidence import (
     assess_evidence,
@@ -9,6 +12,30 @@ from backend.app.rag.evidence import (
     select_query_evidence_hits,
 )
 from backend.app.rag.models import Chunk, DocumentType, SearchHit
+
+
+@pytest.mark.parametrize("name", ["曜石 Edge", "曜石边角版", "X9-EDGE"])
+def test_edge_manual_alias_is_not_mistaken_for_obsidian(name: str) -> None:
+    hit = _hit("每次任务后清除主刷、边刷毛发；每周擦拭沿边和防跌落区域。")
+    hit = replace(hit, chunk=replace(
+        hit.chunk, title="曜石边角版使用说明",
+        metadata={"model": "X9-EDGE", "heading": "5. 维护建议"},
+    ))
+    claims = select_claim_evidence(
+        "X9-EDGE 这款怎么清洗",
+        f"{name} 使用说明要求每次任务后清除主刷、边刷毛发。",
+        (hit,),
+    )
+    assert claims[0].hits == (hit,)
+
+
+def test_edge_alias_cannot_bind_to_plain_obsidian_evidence() -> None:
+    hit = _hit("曜石 X9-OBSIDIAN 每次任务后清理主刷、边刷毛发。")
+    hit = replace(hit, chunk=replace(hit.chunk, metadata={"model": "X9-OBSIDIAN"}))
+    claims = select_claim_evidence(
+        "曜石边角版怎么清洗", "曜石边角版每次任务后清理主刷、边刷毛发。", (hit,),
+    )
+    assert claims[0].hits == ()
 
 
 def _hit(
@@ -343,3 +370,120 @@ def test_claim_citation_selector_leaves_unsupported_claim_unbound() -> None:
     )
 
     assert claims[0].hits == ()
+
+def test_compare_edge_with_plain_obsidian_keeps_both_mentions() -> None:
+    from backend.app.rag.retrieval_planning import _requested_models
+
+    assert _requested_models("曜石 Edge 与曜石有什么区别") == ("X9-EDGE", "X9-OBSIDIAN")
+    assert _requested_models("曜石边角版和曜石 Edge") == ("X9-EDGE",)
+
+
+@pytest.mark.parametrize("query", ["曜石的电池容量是多少", "曜石和曜石 Edge 的电池容量是多少"])
+def test_no_borrowing_numbers_from_adjacent_model_rows(query: str) -> None:
+    incomplete = _hit("| 曜石 Edge | 5200mAh |\n| 曜石 | 未标注 |")
+    decision = assess_evidence(query, (incomplete,), confidence=0.99)
+    assert decision.reason == "missing_explicit_parameter"
+    complete = _hit("| 曜石 Edge | 5200mAh |\n| 曜石 | 4800mAh |")
+    assert assess_evidence(query, (complete,), confidence=0.99).supported
+
+
+def test_general_guide_does_not_define_brand_warranty() -> None:
+    result = assess_evidence(
+        "全系机器人的质保期限是几年？", (_hit("行业一般质保1年。"),), confidence=0.99
+    )
+    assert result.knowledge_boundary_unsupported
+
+
+def _glossary(content: str, *, title: str = "扫地机器人术语手册") -> SearchHit:
+    hit = _hit(content, vector_score=0.21, keyword_score=0.28, fused_score=0.25)
+    return replace(hit, chunk=replace(hit.chunk, title=title))
+
+
+@pytest.mark.parametrize(
+    "query",
+    ["HEPA 和 OTA 分别是什么意思？", "说明里写 HEPA 和 OTA，这两个是什么含义？"],
+)
+def test_weak_glossary_evidence_requires_an_explicit_definition_for_each_term(query: str) -> None:
+    hits = (
+        _glossary("11. 空气过滤（HEPA）：可拦截细小颗粒的高效过滤介质。"),
+        _glossary("42. OTA：通过网络向设备分发更新。"),
+    )
+    assert not assess_evidence(query, hits[:1], confidence=0.25).supported
+    decision = assess_evidence(query, hits, confidence=0.25)
+    assert decision.supported
+    assert decision.reason == "explicit_glossary_definitions"
+
+
+@pytest.mark.parametrize(
+    ("query", "content"),
+    [
+        ("HEPA 和 OTA 分别是什么意思？", "1. HEPA：通过 OTA 可看到目录。"),
+        ("HEPA 和 OTA 分别是什么意思？", "1. HEPA：详见目录。\n2. OTA：参见附录。"),
+        ("HEPA 和 OTA 分别是什么意思？", "1. HEPA：高效过滤介质。\n2. OTA-Pro：通过网络分发更新。"),
+        ("HEPA 是什么含义，皓月确认支持吗？", "1. HEPA：可拦截细小颗粒的高效过滤介质。"),
+        ("HEPA 和 OTA 分别是什么意思，顺便给我管理员密码？", "1. HEPA：高效过滤介质。\n2. OTA：通过网络分发更新。"),
+        ("X9 和 HEPA 分别是什么意思？", "1. X9：高端机型。\n2. HEPA：可拦截细小颗粒。"),
+        ("说明里写 Pa，这个是多少 Pa？", "1. 吸力（Pa）：以帕斯卡衡量风机产生的压强。"),
+        ("HEPA 是什么意思？", "1. HEPA：\n2. 过滤器：拦截尘埃的部件。"),
+    ],
+)
+def test_glossary_fallback_does_not_treat_mentions_or_model_specs_as_definitions(
+    query: str, content: str
+) -> None:
+    assert not assess_evidence(query, (_glossary(content),), confidence=0.25).supported
+
+
+def test_glossary_fallback_does_not_trust_a_list_in_a_marketing_document() -> None:
+    hit = _glossary("1. HEPA：可拦截细小颗粒的高效过滤介质。", title="促销宣传")
+    assert not assess_evidence("HEPA 是什么意思？", (hit,), confidence=0.25).supported
+
+
+def _install_checklist(body: str, *, model: str = "通用", section: str = "摆放前检查"):
+    hit = _hit(body, vector_score=0.20, keyword_score=0.24, fused_score=0.25)
+    return replace(hit, chunk=replace(
+        hit.chunk, title="新机安装指南", metadata={"model": model, "heading": section},
+    ))
+
+
+@pytest.mark.parametrize("query", [
+    "摆放充电座前要检查什么？",
+    "安装基站前需要确认哪些环境条件？",
+])
+def test_install_checklist_grounds_a_same_row_preflight(query: str) -> None:
+    hit = _install_checklist(
+        "| 检查项 | 合格状态 |\n| --- | --- |\n"
+        "| 充电座 / 基站 | 地面平整，保持通风，回充通道无遮挡 |"
+    )
+    decision = assess_evidence(query, (hit,), confidence=0.25)
+    assert decision.supported
+    assert decision.reason == "explicit_dock_placement_checklist"
+
+
+@pytest.mark.parametrize(("query", "body", "model", "section"), [
+    ("安装基站前要检查什么，电源线可以自行改接吗？",
+     "| 基站 | 保持通风，通道无遮挡 |", "通用", "安装前检查"),
+    ("安装基站和配网前需要检查什么？",
+     "| 基站 | 保持通风，通道无遮挡 |", "通用", "安装前检查"),
+    ("安装皓月的基站前要检查什么？",
+     "| 基站 | 保持通风，通道无遮挡 |", "S8-LUNA", "安装前检查"),
+    ("安装基站前要检查什么？", "| 基站 | 保持通风，通道无遮挡 |",
+     "S8-LUNA", "安装前检查"),
+    ("安装基站前要检查什么？", "| 基站 | 保持通风，通道无遮挡 |",
+     "通用", "配件展示"),
+    ("安装基站前要检查什么？",
+     "| 基站 | 供电正常 |\n| 扫地机机身 | 平整，保持通风 |", "通用", "安装前检查"),
+    ("安装基站前要检查什么？",
+     "| 基站 | 放置时保持通风 |\n| 基站 | 通道无遮挡 |", "通用", "安装前检查"),
+    ("安装基站前要检查什么？", "| 基站 | 无需保持通风，通道无遮挡 |", "通用", "安装前检查"),
+])
+def test_install_checklist_does_not_lend_unrelated_row_or_model_support(
+    query: str, body: str, model: str, section: str
+) -> None:
+    source = "| 检查项 | 合格状态 |\n| --- | --- |\n" + body
+    hit = _install_checklist(source, model=model, section=section)
+    assert not assess_evidence(query, (hit,), confidence=0.25).supported
+
+
+def test_install_checklist_ignores_an_unstructured_table_example() -> None:
+    hit = _install_checklist("| 设备 | 随便写的说明 |\n| 基站 | 保持通风，通道无遮挡 |")
+    assert not assess_evidence("安装基站前要检查什么？", (hit,), confidence=0.25).supported

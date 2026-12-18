@@ -136,6 +136,22 @@ export interface UsageSummary {
   data_through_at: string | null
 }
 
+export interface ModelUsageRow {
+  model: string | null
+  calls: number
+  incomplete_calls: number
+  input_tokens: number | null
+  output_tokens: number | null
+  total_tokens: number | null
+}
+
+export interface ModelUsageDashboard extends Omit<ModelUsageRow, 'model'> {
+  days: number
+  since: string
+  until: string
+  models: ModelUsageRow[]
+}
+
 export interface UsageEvent {
   id: string
   event_type: 'product_detail_viewed' | 'product_3d_viewed' | 'product_recommended'
