@@ -20,7 +20,7 @@ from backend.app.agent.contracts import (
     ReportScope,
     RunStatus,
 )
-from backend.app.agent.runtime import is_catalog_inventory_intent
+from backend.app.agent.runtime import format_design_inventory, is_catalog_inventory_intent
 from backend.app.agent.tooling import CancellationToken
 from backend.app.application.ports import RunExecution
 
@@ -84,7 +84,7 @@ class RuntimeRunExecutor:
         recommendations = ()
         catalog_products: tuple[CatalogProduct, ...] = ()
         try:
-            if _is_robot_recommendation_intent(execution.input_content):
+            if not format_design_inventory(execution.input_content) and _is_robot_recommendation_intent(execution.input_content):
                 # Fetch the complete small catalog first. The final answer is
                 # the source of truth for which cards are safe to display.
                 recommendations = await recommend_robots(execution.input_content, limit=6)
@@ -200,8 +200,10 @@ class RuntimeRunExecutor:
                     "content_chars": len(result.public_content),
                 },
             )
+            is_design_inventory = result.retrieval_strategy == "catalog-design-inventory"
             if (
-                not recommendations
+                not is_design_inventory
+                and not recommendations
                 and result.status is RunStatus.COMPLETED
                 and _answer_mentions_known_product(result.public_content)
             ):
@@ -216,7 +218,7 @@ class RuntimeRunExecutor:
                     )
                 except RobotCatalogMcpError:
                     recommendations = ()
-            selected_recommendations = _filter_recommendations(
+            selected_recommendations = () if is_design_inventory else _filter_recommendations(
                 recommendations, result.public_content
             )
             # A recommendation answer may be phrased generically (for
@@ -225,7 +227,8 @@ class RuntimeRunExecutor:
             # attached to those candidates instead of dropping them entirely;
             # product_id remains the only key the frontend uses for images.
             if (
-                not selected_recommendations
+                not is_design_inventory
+                and not selected_recommendations
                 and recommendations
                 and _is_robot_recommendation_intent(execution.input_content)
                 and result.status is RunStatus.COMPLETED

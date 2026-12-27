@@ -21,7 +21,7 @@ from ..rag.evidence import (
 from ..rag.models import Chunk, Citation, DocumentType, RetrievalResult, SearchHit
 from ..rag.ports import RetrieverPort
 from ..rag.retrieval import RetrievalUnavailable
-from ..rag.retrieval_planning import is_collection_query, select_context_hits
+from ..rag.retrieval_planning import _requested_models, is_collection_query, select_context_hits
 from ..rag.security import (
     render_untrusted_context,
     scan_retrieved_content,
@@ -152,6 +152,15 @@ def format_user_visible_answer(content: str) -> str:
     return re.sub(r"[ \t]{2,}", " ", formatted).strip()
 
 
+def _has_specific_design(text: str) -> bool:
+    # Reuse legacy aliases without changing public retrieval or shopping. The
+    # three showroom-only names are recognized solely to avoid list routing.
+    return bool(_requested_models(text) or re.search(
+        r"(?i)(?:s8|x9|m6)(?:\s*[-_]\s*|\s+)[a-z][a-z0-9]*|s8echo|x9comb|m6spot|回声|梳影|方糖",
+        text,
+    ))
+
+
 def is_catalog_inventory_intent(text: str) -> bool:
     """Recognize exact catalog count/list questions before generic RAG."""
     compact = re.sub(r"\s+", "", text).casefold()
@@ -176,11 +185,50 @@ def is_catalog_inventory_intent(text: str) -> bool:
     )
     if not any(marker in compact for marker in inventory_markers):
         return False
+    if _has_specific_design(text) or re.search(r"颜色|功能|性能|参数|优势|区别|缺点|特点|用途|模式|品牌|版本|配件|耗材|故障|保修", compact):
+        return False
     # “产品” is sufficient in this product-only assistant; explicit robot
     # terms are accepted as well for callers that phrase the question narrowly.
     return "产品" in compact or any(
         term in compact for term in ("机器人", "扫地机", "扫拖", "型号", "机型")
     )
+
+
+# Display-only design lineup. Keep this separate from the six commercial
+# recommendation records and their budget/feature filtering.
+_DISPLAY_DESIGN_LINEUP = (
+    ("S8-LUNA", "皓月"), ("S8-AIR", "S8 Air 轻羽"), ("S8-ECHO", "回声"),
+    ("X9-OBSIDIAN", "曜石"), ("X9-EDGE", "Edge"), ("X9-COMB", "梳影"),
+    ("M6-TERRA", "霞陶"), ("M6-MINI", "Mini"), ("M6-SPOT", "方糖"),
+)
+
+
+def format_design_inventory(text: str) -> str | None:
+    """Unqualified display count/list only, not pricing, stock or recommendations."""
+    compact = re.sub(r"\s+", "", text).casefold()
+    families = tuple(dict.fromkeys(re.findall(r"(?:s8|x9|m6)(?![-a-z0-9])", compact)))
+    if not is_catalog_inventory_intent(text) and not (
+        families and re.search(r"多少款|几款|哪些|清单|型号列表", compact)
+    ):
+        return None
+    if re.search(r"适合|推荐|预算|价格|价位|元|多少钱|颜色|功能|性能|参数|优势|区别|缺点|特点|用途|模式|品牌|版本|配件|耗材|保修|故障|对比|比较", compact):
+        return None
+    # Exact product questions are not family inventory questions.
+    if _has_specific_design(text):
+        return None
+    if re.search(r"(?:19|20)[0-9]{2}(?:年|[-/][0-9]{1,2})|以前|过去|去年|昨天|前天|上周|上个月|历史", compact):
+        return "当前仅能核对项目展厅设计目录，缺少所问日期的目录记录，无法确认当时机型数量。"
+    if re.search(r"库存|在售|现货|销量|出货|上市", compact):
+        return "项目展厅设计目录不代表在售或库存，当前没有相应销售记录可以核对。"
+    if len(families) > 1:
+        return None
+    family = families[0].upper() if families else None
+    items = tuple(row for row in _DISPLAY_DESIGN_LINEUP if not family or row[0].startswith(family + "-"))
+    scope = f"{family} 系列" if family else "智扫通"
+    lines = [f"{scope}展厅设计目录共有 {len(items)} 款扫地机器人："]
+    lines.extend(f"{i}. {name}（{model}）" for i, (model, name) in enumerate(items, 1))
+    lines.append("以上为项目展厅型号清单，不代表实际库存、在售或售价。")
+    return "\n".join(lines)
 
 
 def is_catalog_recommendation_intent(text: str) -> bool:
@@ -717,22 +765,29 @@ class AgentRuntime:
                 )
             if request.report_tool_executions:
                 self._record_tool_executions(trace, request.report_tool_executions)
-            if request.catalog_products and is_catalog_inventory_intent(request.user_text):
+            inventory_safe = not any(classify_user_risk(request.user_text)) and not self._detector.scan(
+                request.user_text, source="user"
+            )
+            design_inventory = format_design_inventory(request.user_text) if inventory_safe else None
+            if design_inventory or (
+                inventory_safe and request.catalog_products and is_catalog_inventory_intent(request.user_text)
+            ):
                 step = trace.start(
                     StepType.TOOL,
-                    "reading the complete curated robot catalog",
+                    "reading display design lineup" if design_inventory else "reading the complete curated robot catalog",
                 )
                 state.transition(RunStatus.COMPLETED)
                 trace.finish(
                     step,
                     StepStatus.SUCCEEDED,
+                    "display design lineup scoped to query" if design_inventory else
                     f"catalog inventory loaded: {len(request.catalog_products)} products",
                 )
                 memory_warning = await self._extract_memory(request)
                 return AgentRunResult(
                     run_id=run_id,
                     status=state.status,
-                    public_content=format_catalog_inventory(request.catalog_products),
+                    public_content=design_inventory or format_catalog_inventory(request.catalog_products),
                     candidate_content=None,
                     citations=(),
                     trace=trace.snapshot(),
@@ -741,7 +796,7 @@ class AgentRuntime:
                     degraded_dependencies=tuple(dict.fromkeys(degraded)),
                     memory_warning=memory_warning,
                     model_name="curated-catalog",
-                    retrieval_strategy="catalog-inventory",
+                    retrieval_strategy="catalog-design-inventory" if design_inventory else "catalog-inventory",
                 )
             # Explicit LangGraph route: inspect durable memory first, then
             # perform grounded retrieval.  This keeps ordinary questions from
