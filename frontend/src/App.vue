@@ -11,7 +11,7 @@ import { isRecommendationProduct } from './features/chat/product-catalog'
 import ProductRecommendations from './features/chat/ProductRecommendations.vue'
 import ChatModelReference from './features/chat/ChatModelReference.vue'
 import AssistantAnswer from './features/chat/AssistantAnswer.vue'
-import { mergeProductRecommendations } from './features/chat/product-recommendation-fallback'
+import { directAnswerProduct, mergeProductRecommendations } from './features/chat/product-recommendation-fallback'
 import {
   commitSessionMessages,
   hasPersistedCompletedReply,
@@ -785,16 +785,35 @@ function recordProductUsageEvent(eventType: 'product_detail_viewed' | 'product_3
   })
 }
 
-function messageRecommendations(message: Message) {
+function historicalQuestion(message: Message, index: number) {
+  if (message.role !== 'assistant') return ''
+  const question = message.reply_to_message_id
+    ? historicalMessages.value.find(parent => parent.id === message.reply_to_message_id && parent.role === 'user')
+    : visibleHistoricalMessages.value[index - 1]
+  return question?.role === 'user' ? question.content : ''
+}
+
+function historicalAnswerProduct(message: Message, index: number) {
+  if (message.status !== 'completed') return
+  return directAnswerProduct(historicalQuestion(message, index), message.content, (message.citations ?? []).map(c => c.title))
+}
+
+const activeAnswerProduct = computed(() => directAnswerProduct(
+  submittedQuestion.value, chat.assistantText, chat.citations.map(c => c.title),
+))
+
+function messageRecommendations(message: Message, index: number) {
   return mergeProductRecommendations(
     (message.product_recommendations ?? []).map(toProductRecommendationView),
     message.content,
+    historicalQuestion(message, index),
   )
 }
 
 const activeProductRecommendations = computed(() => mergeProductRecommendations(
   chat.productRecommendations,
   chat.assistantText,
+  submittedQuestion.value,
 ))
 
 function messageCitations(message: Message) {
@@ -1207,7 +1226,7 @@ async function confirmCancelActiveRun() {
       <section id="agent-desk" class="stage" aria-label="聊天工作区">
         <div class="thread-head" data-reveal><div><p class="eyebrow">CASE · {{ mockPreview.caseId }}</p><h1>{{ mockPreview.title }}</h1><p>{{ mockPreview.summary }}</p></div><button class="trace-link" type="button"><span>◉</span>运行追踪 <b>{{ chat.runId || '尚未运行' }}</b><i>↗</i></button></div>
         <div class="thread-rule"></div>
-        <article v-for="message in visibleHistoricalMessages" :key="message.id" class="message" :class="message.role === 'user' ? 'customer' : 'agent'" data-reveal>
+        <article v-for="(message, index) in visibleHistoricalMessages" :key="message.id" class="message" :class="message.role === 'user' ? 'customer' : 'agent'" data-reveal>
           <div class="message-meta">
             <span v-if="message.role === 'user'" class="message-avatar user"><img :src="authUser?.avatar_url || defaultAvatarUrl" :alt="`${authUser?.nickname || '用户'}的头像`" /><i>{{ userInitial }}</i></span>
             <span v-else class="message-avatar bot">智</span>
@@ -1222,7 +1241,8 @@ async function confirmCancelActiveRun() {
             <div class="sources-head"><span>依据资料</span><small>{{ messageCitations(message).length }} 条可定位引用</small></div>
             <div class="source-grid"><button v-for="citation in messageCitations(message)" :key="`${message.id}:${citation.document_id}`" class="source-card" type="button"><span class="source-index">#</span><div><b>{{ citation.title }}</b><p>{{ citation.page ? `第 ${citation.page} 页` : '知识库资料' }}</p></div><i>↗</i></button></div>
           </section>
-          <ProductRecommendations v-if="message.role === 'assistant'" :recommendations="messageRecommendations(message)" @select="openRecommendedProduct" />
+          <ChatModelReference v-if="historicalAnswerProduct(message, index)" :product="historicalAnswerProduct(message, index)" @select="openRecommendedProduct" />
+          <ProductRecommendations v-else-if="message.role === 'assistant'" :recommendations="messageRecommendations(message, index)" @select="openRecommendedProduct" />
         </article>
 
         <article v-if="submittedQuestion" class="message customer" data-reveal><div class="message-meta"><span class="message-avatar user"><img :src="authUser?.avatar_url || defaultAvatarUrl" :alt="`${authUser?.nickname || '用户'}的头像`" /><i>{{ userInitial }}</i></span><b>{{ authUser?.nickname || '用户' }}</b><time>刚刚</time></div><p>{{ submittedQuestion }}</p><ChatModelReference :question="submittedQuestion" @select="openRecommendedProduct" /></article>
@@ -1236,7 +1256,8 @@ async function confirmCancelActiveRun() {
           <AssistantAnswer v-else-if="chat.displayAssistantText || chat.assistantText || chat.runOutcome === 'completed'" :content="chat.displayAssistantText || chat.assistantText || '回答已生成。'" aria-live="polite" />
           <section v-else class="tool-card"><div class="tool-top"><span class="tool-icon">↻</span><div><b>{{ chat.runOutcome === 'cancelled' ? '本次运行已取消' : '小智正在思考' }}</b><small>{{ chat.runOutcome === 'cancelled' ? '已通知服务端停止执行，候选内容不会发布。' : '正在整理相关资料并核对信息' }}</small></div><span class="tool-ok">{{ chat.runOutcome === 'cancelled' ? '已取消' : '处理中' }}</span></div></section>
           <section v-if="chat.citations.length" class="sources"><div class="sources-head"><span>依据资料</span><small>{{ chat.citations.length }} 条可定位引用</small></div><div class="source-grid"><button v-for="(citation, index) in chat.citations" :key="`${citation.documentVersion}:${citation.chunkId}`" class="source-card" type="button"><span class="source-index">{{ String(index + 1).padStart(2, '0') }}</span><div><b>{{ citation.title }}</b><p>{{ citation.locator }}</p></div><i>↗</i></button></div></section>
-          <ProductRecommendations :recommendations="activeProductRecommendations" @select="openRecommendedProduct" />
+          <ChatModelReference v-if="activeAnswerProduct" :product="activeAnswerProduct" @select="openRecommendedProduct" />
+          <ProductRecommendations v-else :recommendations="activeProductRecommendations" @select="openRecommendedProduct" />
         </article>
         <div v-if="chat.previewState === 'loading' && !chat.assistantText" class="streaming-indicator" role="status" aria-live="polite"><span class="runner" aria-hidden="true">🏃</span><span>小智正在整理资料并生成回答</span></div>
 

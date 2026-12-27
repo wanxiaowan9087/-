@@ -1,7 +1,7 @@
 import { describe, expect, it } from 'vitest'
 import { featureGuide, products } from './product-catalog'
 import { robotModels } from './robotModels'
-import { catalogRecommendationCards, mergeProductRecommendations, productPresentations } from './product-recommendation-fallback'
+import { directAnswerProduct, catalogRecommendationCards, mergeProductRecommendations, productPresentations } from './product-recommendation-fallback'
 
 describe('mergeProductRecommendations', () => {
   it('hydrates historical answers that named canonical model codes before cards were persisted', () => {
@@ -93,5 +93,67 @@ describe('catalogRecommendationCards', () => {
       ...['s8-echo', 'x9-comb', 'm6-spot'].map(productId => ({ ...incoming, productId, imageKey: 'robot-' + productId })),
     ])).toEqual([])
     expect(catalogRecommendationCards([{ ...incoming, imageKey: null }])).toHaveLength(1)
+  })
+})
+
+
+describe('directAnswerProduct', () => {
+  it('maps a bare or series-prefixed Fangtang intro to the model answered', () => {
+    for (const question of ['介绍一下方糖', '介绍一下m6方糖']) {
+      expect(directAnswerProduct(question, '**M6-SPOT（方糖）** 是一款局部干扫机器人。'))
+        .toMatchObject({ id: 'm6-spot', image: '/models/posters/m6-spot.png' })
+      expect(directAnswerProduct(question, '方糖主要用于局部干扫。')).toMatchObject({ id: 'm6-spot' })
+      expect(directAnswerProduct(question, 'M6-SPOT 的资料不足，无法确认。')).toBeUndefined()
+      expect(directAnswerProduct(question, 'X9-COMB 是一款干扫机器人。')).toBeUndefined()
+      expect(directAnswerProduct(question, '方糖主要由白砂糖制成。')).toBeUndefined()
+    }
+  })
+
+  it('anchors a direct COMB answer to its own trusted asset instead of a compare offer', () => {
+    expect(directAnswerProduct('X9-COMB呢', 'X9-COMB（梳影）是一款干扫机器人。还是想对比它和 X9-EDGE 吗？'))
+      .toMatchObject({ id: 'x9-comb', image: '/models/posters/x9-comb.png', modelUrl: '/models/x9-comb.glb' })
+  })
+
+  it('does not turn comparison, recommendation or an unrelated answer into a direct card', () => {
+    const answer = 'X9-COMB（梳影）是一款干扫机器人。'
+    expect(directAnswerProduct('对比 X9-COMB 和 X9-EDGE', answer)).toBeUndefined()
+    expect(directAnswerProduct('推荐 X9-COMB 还是别的？', answer)).toBeUndefined()
+    expect(directAnswerProduct('X9-COMB 呢', '想了解 X9-COMB 吗？')).toBeUndefined()
+  })
+})
+
+
+describe('scoped card evidence consistency', () => {
+  const question = '介绍一下梳影'
+  const answer = 'X9-COMB 是一款干扫机器人。'
+
+  it.each([
+    [[], true],
+    [['通用维护说明'], true],
+    [['X9-COMB 使用说明'], true],
+    [['X9-EDGE 使用说明', 'X9-COMB 使用说明'], true],
+    [['X9-EDGE 使用说明', '通用维护说明'], false],
+    [['X9-COMB 和 X9-EDGE 对比'], false],
+  ] as const)('validates citation model identities for %j', (titles, shown) => {
+    expect(Boolean(directAnswerProduct(question, answer, titles))).toBe(shown)
+  })
+
+  it('prevents a wrong legacy fallback but preserves comparison intent', () => {
+    const other = 'X9-EDGE 是一款扫地机器人。'
+    expect(mergeProductRecommendations([], other, question)).toEqual([])
+    expect(mergeProductRecommendations([], other, '对比 X9-COMB 和 X9-EDGE').map(item => item.productId)).toEqual(['x9-edge'])
+    expect(mergeProductRecommendations([], other, '推荐一款扫地机器人').map(item => item.productId)).toEqual(['x9-edge'])
+  })
+})
+
+
+describe('display inventory is not a purchase recommendation', () => {
+  it('suppresses both inferred and historical purchase cards for a deterministic design list', () => {
+    const answer = '智扫通展厅设计目录共有 9 款扫地机器人：\n1. S8-LUNA'
+    const selected = mergeProductRecommendations([], 'S8-LUNA', '推荐一款扫地机器人')
+    expect(selected).toHaveLength(1)
+    expect(mergeProductRecommendations(selected, answer, '你们家有多少产品？')).toEqual([])
+    expect(mergeProductRecommendations([], 'X9 系列展厅设计目录共有 3 款扫地机器人：\n1. X9-EDGE')).toEqual([])
+    expect(mergeProductRecommendations(selected, '我根据需求推荐 S8-LUNA', '推荐一款扫地机器人')).toEqual(selected)
   })
 })

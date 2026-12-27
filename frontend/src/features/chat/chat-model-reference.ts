@@ -24,6 +24,14 @@ export function resolveChatModelReference(question: string) {
     const alias = match[0].replace(/\s/g, '')
     ids.add(catalogAliases.get(alias) ?? aliasesWithoutCatalogName.get(alias) ?? alias)
   }
+  // Chinese nicknames can be ordinary words. Only accept them bare when
+  // the whole utterance is an explicit introduction request.
+  if (!ids.size) {
+    const bare = /^(?:请|麻烦)?(?:给我)?(?:介绍(?:一下|下)?|说说|讲讲)\s*(?:扫地机器人|机器人)?\s*[「『“"]?(回声|梳影|方糖)[」』”"]?\s*(?:这款(?:扫地机器人|机器人)?|扫地机器人|机器人)?[。？?！!]*$/u.exec(value.trim())
+    const bareIds = new Map([['回声', 's8-echo'], ['梳影', 'x9-comb'], ['方糖', 'm6-spot']])
+    const id = bare && bareIds.get(bare[1])
+    if (id) ids.add(id)
+  }
   if (ids.size !== 1) return null
   const [id] = ids
   if (!id || !supported.has(id)) return null
